@@ -338,7 +338,7 @@ public class EditGroupActivity extends AppCompatActivity {
     private int importFacesFromQqMedia() {
         int imported = 0;
         try {
-            File qqFacesDir = new File("/sdcard/Android/media/com.tencent.mobileqq/emoji_reactor/qq_faces");
+            File qqFacesDir = com.emoji.reactor.util.StoragePaths.getQqMediaFacesDir();
             File metaFile = new File(qqFacesDir, "faces_meta.json");
             if (!metaFile.exists() || metaFile.length() <= 0) return 0;
             byte[] buf = new byte[(int) metaFile.length()];
@@ -357,7 +357,10 @@ public class EditGroupActivity extends AppCompatActivity {
                 JSONObject obj = arr.getJSONObject(i);
                 String id = obj.optString("emojiId", "").trim();
                 if (id.isEmpty()) continue;
-                File src = new File(qqFacesDir, "face_" + id + ".png");
+                File src = new File(qqFacesDir, "face_" + id + ".dat");
+                if (!src.exists() || src.length() <= 0) {
+                    src = new File(qqFacesDir, "face_" + id + ".png");
+                }
                 if (!src.exists() || src.length() <= 0) continue;
                 File dst = new File(liveDir, "face_" + id + ".png");
                 if (!dst.exists() || dst.length() <= 0) {

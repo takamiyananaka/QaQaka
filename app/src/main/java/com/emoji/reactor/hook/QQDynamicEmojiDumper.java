@@ -77,9 +77,20 @@ public class QQDynamicEmojiDumper {
         // 1. 挂载被动安全监听探针
         attachRealtimeSniffers(cl);
 
-        // 2. 宿主完全就绪后再执行首次同步
+        // 2. 宿主启动后立即补齐当前用户空间（含双开 User 999）的 .nomedia 防护并刷新 MediaStore
         if (dumpHandler != null) {
             final ClassLoader targetCl = cl;
+            dumpHandler.postDelayed(() -> {
+                try {
+                    Context ctx = getHostContext(targetCl);
+                    if (ctx != null) {
+                        com.emoji.reactor.util.StoragePaths.refreshMediaStoreAfterNoMedia(ctx);
+                    }
+                } catch (Throwable t) {
+                    AppLogger.d(TAG, "宿主启动补齐 .nomedia 安全跳过: " + t.getMessage());
+                }
+            }, 3000L);
+            // 3. 宿主完全就绪后再执行首次同步
             dumpHandler.postDelayed(() -> syncOfficialEmojisFromHost(targetCl), 10000L);
         }
     }
@@ -1396,8 +1407,9 @@ public class QQDynamicEmojiDumper {
      */
     private static void writeFacesToSharedMedia(Context context, JSONArray syncJsonArray, Map<Integer, List<File>> idx) {
         try {
-            File outDir = new File(com.emoji.reactor.util.StoragePaths.getQqMediaEmojiReactorDir(), "qq_faces");
+            File outDir = com.emoji.reactor.util.StoragePaths.getQqMediaFacesDir();
             if (!outDir.exists()) outDir.mkdirs();
+            com.emoji.reactor.util.StoragePaths.ensureNoMedia(outDir);
             int written = 0;
             for (int i = 0; i < syncJsonArray.length(); i++) {
                 JSONObject obj = syncJsonArray.getJSONObject(i);
@@ -1414,7 +1426,7 @@ public class QQDynamicEmojiDumper {
                 if (best == null) continue;
                 byte[] bytes = readFileBytes(best);
                 if (bytes == null || bytes.length == 0) continue;
-                File dst = new File(outDir, "face_" + cleanId + ".png");
+                File dst = new File(outDir, "face_" + cleanId + ".dat");
                 try (java.io.FileOutputStream fos = new java.io.FileOutputStream(dst, false)) {
                     fos.write(bytes);
                     fos.flush();

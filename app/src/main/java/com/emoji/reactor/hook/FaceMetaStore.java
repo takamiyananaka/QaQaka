@@ -45,6 +45,10 @@ public final class FaceMetaStore {
     private FaceMetaStore() {
     }
 
+    private static File getFacesDir() {
+        return com.emoji.reactor.util.StoragePaths.getQqMediaFacesDir();
+    }
+
     /**
      * 表情名称解析: ID → 官方中文名 (落盘 meta 优先, 经典表兜底, 最终降级 "表情ID")
      */
@@ -124,7 +128,7 @@ public final class FaceMetaStore {
      */
     public static Bitmap loadFaceBitmap(int faceId) {
         try {
-            File f = new File(FACES_DIR, "face_" + faceId + ".png");
+            File f = getFaceFile(faceId);
             if (f.exists() && f.length() > 0) {
                 Bitmap bm = BitmapFactory.decodeFile(f.getAbsolutePath());
                 if (bm != null) return bm;
@@ -144,7 +148,12 @@ public final class FaceMetaStore {
      * 落盘表情 PNG 文件句柄 (供判断存在性/大小)
      */
     public static File getFaceFile(int faceId) {
-        return new File(FACES_DIR, "face_" + faceId + ".png");
+        File dir = getFacesDir();
+        File dat = new File(dir, "face_" + faceId + ".dat");
+        if (dat.exists() && dat.length() > 0) {
+            return dat;
+        }
+        return new File(dir, "face_" + faceId + ".png");
     }
 
     /**

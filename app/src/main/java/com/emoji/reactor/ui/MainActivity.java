@@ -121,6 +121,9 @@ public class MainActivity extends AppCompatActivity implements EmojiGroupAdapter
         ConfigManager.ensureDefaultMenuIconExported(this);
         ConfigManager.ensureDefaultBallIconExported(this);
         ConfigManager.syncFullConfigToFile(this);
+        final android.content.Context appCtx = getApplicationContext();
+        android.os.AsyncTask.THREAD_POOL_EXECUTOR.execute(() ->
+                com.emoji.reactor.util.StoragePaths.refreshMediaStoreAfterNoMedia(appCtx));
 
         if (btnChangeMenuIcon != null) {
             btnChangeMenuIcon.setOnClickListener(v -> pickImageLauncher.launch("image/*"));
