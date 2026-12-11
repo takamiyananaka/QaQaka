@@ -3,6 +3,7 @@ package com.emoji.reactor.feature.impl;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Resources;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.BitmapShader;
@@ -10,6 +11,7 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.Shader;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.AsyncTask;
 import android.util.LruCache;
@@ -36,6 +38,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import android.widget.AbsListView;
 import android.widget.BaseAdapter;
 import androidx.recyclerview.widget.RecyclerView;
@@ -76,6 +79,9 @@ public class CustomAvatarFeature extends BaseFeature {
     }
 
     // 工业级 LRU 圆形位图内存池（固定上限 48 项）
+    // 局部复用 Rect 实例，消除高频 120Hz 绘制路径中的 new Rect 内存抖动
+    private static final ThreadLocal<Rect> sDrawRect = ThreadLocal.withInitial(Rect::new);
+
     private static final LruCache<String, Bitmap> circleBitmapCache = new LruCache<>(48);
 
     // 记录每个 UIN 已解码头像文件的物理修改时间戳，文件变动即刻自动失效重载
@@ -86,6 +92,9 @@ public class CustomAvatarFeature extends BaseFeature {
 
     // Qzone 图片赋值防递归死循环守卫
     private static final ThreadLocal<Boolean> sIsSettingQzoneImage = new ThreadLocal<>();
+
+    // [P1-03] ImageView 切面设图防递归死循环守卫 (彻底杜绝 StackOverflowError)
+    private static final ThreadLocal<Boolean> sIsSettingCustomAvatar = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     // 全局防重入方法集合，杜绝多 ClassLoader 下核心 Hook 重复级联挂载
     private static final java.util.Set<Method> sHookedMethodSet = Collections.synchronizedSet(new java.util.HashSet<>());
@@ -128,7 +137,7 @@ public class CustomAvatarFeature extends BaseFeature {
                                         if (f.isFile() && f.length() < 1000000) {
                                             f.delete();
                                         }
-                                    } catch (Exception ignored) {}
+                                    } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
                                 }
                             }
                         }
@@ -152,8 +161,8 @@ public class CustomAvatarFeature extends BaseFeature {
                 XposedHelpers.callStaticMethod(ud, "clearMemoryCache");
                 AppLogger.i(TAG, "【成功清空 QQ 原生 URLDrawable 内存池】");
             }
-        } catch (Throwable t) {
-            AppLogger.d(TAG, "clear URLDrawable 缓存跳过: " + t.getMessage());
+        } catch (Exception e) {
+            AppLogger.d(TAG, "clear URLDrawable 缓存跳过: " + e.getMessage());
         }
 
         // 2. FaceDecoder 全局缓存清空
@@ -173,8 +182,8 @@ public class CustomAvatarFeature extends BaseFeature {
                     }
                 }
             }
-        } catch (Throwable t) {
-            AppLogger.d(TAG, "clear FaceDecoder 缓存跳过: " + t.getMessage());
+        } catch (Exception e) {
+            AppLogger.d(TAG, "clear FaceDecoder 缓存跳过: " + e.getMessage());
         }
 
         // 3. QQAvatarDataServiceImpl 缓存清空
@@ -193,8 +202,37 @@ public class CustomAvatarFeature extends BaseFeature {
                     }
                 }
             }
-        } catch (Throwable t) {
-            AppLogger.d(TAG, "clear QQAvatarDataServiceImpl 缓存跳过: " + t.getMessage());
+        } catch (Exception e) {
+            AppLogger.d(TAG, "clear QQAvatarDataServiceImpl 缓存跳过: " + e.getMessage());
+        }
+
+        // 4. NT 原生 BitmapCache 及 AbsAvatarLoader / RecentContactInfo 静态缓存清空
+        String[] ntCacheClasses = {
+                "com.tencent.qqnt.avatar.impl.cache.BitmapCache",
+                "com.tencent.qqnt.avatar.impl.core.AbsAvatarLoader",
+                "com.tencent.mobileqq.activity.recent.RecentContactInfo"
+        };
+        for (String cName : ntCacheClasses) {
+            try {
+                Class<?> cls = XposedHelpers.findClassIfExists(cName, cl);
+                if (cls != null) {
+                    for (Field f : cls.getDeclaredFields()) {
+                        if (Modifier.isStatic(f.getModifiers())) {
+                            f.setAccessible(true);
+                            Object val = f.get(null);
+                            if (val instanceof LruCache) {
+                                ((LruCache<?, ?>) val).evictAll();
+                                AppLogger.i(TAG, "【成功清空 NT 静态 LruCache】" + cName + "#" + f.getName());
+                            } else if (val instanceof Map) {
+                                ((Map<?, ?>) val).clear();
+                                AppLogger.i(TAG, "【成功清空 NT 静态 Map】" + cName + "#" + f.getName());
+                            }
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                AppLogger.d(TAG, "clear " + cName + " 缓存跳过: " + e.getMessage());
+            }
         }
     }
 
@@ -239,11 +277,16 @@ public class CustomAvatarFeature extends BaseFeature {
     @Override
     public void onInit(ClassLoader cl) throws Throwable {
         sQQClassLoader = cl;
+        warmUpNtCoreClassMappings(cl);
         UidUinHelper.init(cl);
+        hookImageViewSafe(cl);
+        hookBubbleMsgItemVB(cl);
+        hookRecyclerView(cl);
         hookURLDrawable(cl);
         hookFaceDrawableSafe(cl);
         hookQQProAvatarView(cl);
         hookAioAvatarComponent(cl);
+        hookNtAvatarFramework(cl);
         hookRecentChats(cl);
         hookProfileCardComponents(cl);
         hookProfileActivity(cl);
@@ -261,8 +304,13 @@ public class CustomAvatarFeature extends BaseFeature {
     public static void onDynamicClassLoaderLoaded(ClassLoader cl) {
         if (cl == null) return;
         try {
+            warmUpNtCoreClassMappings(cl);
             CustomAvatarFeature feature = getInstance();
+            feature.hookImageViewSafe(cl);
+            feature.hookBubbleMsgItemVB(cl);
+            feature.hookRecyclerView(cl);
             feature.hookURLDrawable(cl);
+            feature.hookNtAvatarFramework(cl);
             feature.hookLibra(cl);
             feature.hookQzone(cl);
             hookStUser(cl);
@@ -278,41 +326,115 @@ public class CustomAvatarFeature extends BaseFeature {
     private static boolean isValidId(String s) {
         if (s == null) return false;
         s = s.trim();
-        if (s.length() < 5) return false;
-        if (s.startsWith("u_") && s.length() >= 8) return true;
-        for (int i = 0; i < s.length(); i++) {
-            if (!Character.isDigit(s.charAt(i))) return false;
-        }
-        return true;
+        int len = s.length();
+        if (len < 5 || len > 32) return false;
+        return RemoteConfigHelper.isNumericUin(s) || RemoteConfigHelper.isNtUid(s);
     }
 
-    public static String extractRawIdFromObject(Object obj) {
-        return extractRawIdFromObject(obj, 0);
-    }
+    private static final Field[] EMPTY_FIELDS = new Field[0];
+    private static final Map<Class<?>, Field[]> sClassIdFieldsCache = new ConcurrentHashMap<>();
+    private static final Map<Class<?>, Field[]> sClassNestedFieldsCache = new ConcurrentHashMap<>();
+    private static final Map<Class<?>, Field[]> sClassUrlFieldsCache = new ConcurrentHashMap<>();
 
-    private static final Map<Class<?>, Field[]> sClassFieldsCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final String[] DIRECT_ID_FIELD_NAMES = {
+            "uin", "uid", "peerUin", "peerUid", "senderUin", "senderUid",
+            "memberUin", "memberuin", "troopMemberUin", "userUin", "mUin", "curUin",
+            "curFriendUin", "hostUin", "toUin", "to_uin", "targetUin", "cardUin", "key_uin", "qzone_uin"
+    };
 
-    private static Field[] getCachedDeclaredFields(Class<?> clazz) {
-        if (clazz == null) return new Field[0];
-        Field[] fields = sClassFieldsCache.get(clazz);
-        if (fields == null) {
+    private static final String[] NESTED_CONTAINER_FIELD_NAMES = {
+            "contactInfo", "recentContactInfo", "info", "user", "userInfo", "cellUserInfo", "feedData",
+            "item", "itemData", "data", "msgItem", "msgRecord"
+    };
+
+    private static final String[] URL_FIELD_NAMES = {
+            "avatarUrl", "logo", "iconUrl", "url", "headUrl", "portrait"
+    };
+
+    /**
+     * 针对 QQ NT 核心类建立静态反射映射缓存，消除运行期探测开销
+     */
+    private static void warmUpNtCoreClassMappings(ClassLoader cl) {
+        if (cl == null) return;
+        String[] coreClasses = {
+                "com.tencent.qqnt.kernel.nativeinterface.RecentContactInfo",
+                "com.tencent.qqnt.kernel.nativeinterface.MemberInfo",
+                "com.tencent.qqnt.kernel.nativeinterface.StUser",
+                "com.tencent.qqnt.kernel.nativeinterface.StFeedCellUserInfo",
+                "com.tencent.qqnt.kernel.nativeinterface.MsgRecord",
+                "com.tencent.qqnt.kernel.nativeinterface.Contact",
+                "com.tencent.mobileqq.data.Friends",
+                "com.tencent.mobileqq.data.TroopMemberInfo",
+                "com.tencent.mobileqq.data.RecentUser",
+                "com.tencent.mobileqq.data.Card",
+                "com.tencent.mobileqq.activity.aio.SessionInfo"
+        };
+        for (String cName : coreClasses) {
             try {
-                fields = clazz.getDeclaredFields();
-                for (Field f : fields) {
-                    f.setAccessible(true);
+                Class<?> clazz = XposedHelpers.findClassIfExists(cName, cl);
+                if (clazz != null) {
+                    Field[] fields = resolveClassIdFields(clazz);
+                    sClassIdFieldsCache.put(clazz, fields);
+                    Field[] nested = resolveNestedContainerFields(clazz);
+                    sClassNestedFieldsCache.put(clazz, nested);
                 }
-            } catch (Exception e) {
-                AppLogger.d(TAG, "getCachedDeclaredFields 安全跳过: " + e.getMessage());
-                fields = new Field[0];
+            } catch (Throwable t) {
+                AppLogger.d(TAG, "warmUpNtCoreClassMappings 预热跳过: " + cName + ", " + t.getMessage());
             }
-            sClassFieldsCache.put(clazz, fields);
         }
-        return fields;
     }
 
-    private static String extractRawIdFromObject(Object obj, int depth) {
-        if (obj == null || depth > 2) return null;
-        if (obj instanceof View || obj instanceof Context || obj instanceof Drawable) return null;
+    private static Field[] resolveClassIdFields(Class<?> clazz) {
+        if (clazz == null || clazz == Object.class) return EMPTY_FIELDS;
+        List<Field> matched = new ArrayList<>(2);
+        Class<?> curr = clazz;
+        while (curr != null && curr != Object.class) {
+            for (String name : DIRECT_ID_FIELD_NAMES) {
+                try {
+                    Field f = curr.getDeclaredField(name);
+                    f.setAccessible(true);
+                    matched.add(f);
+                } catch (NoSuchFieldException ignored) {
+                }
+            }
+            if (!matched.isEmpty()) {
+                break;
+            }
+            curr = curr.getSuperclass();
+        }
+        return matched.isEmpty() ? EMPTY_FIELDS : matched.toArray(new Field[0]);
+    }
+
+    private static Field[] resolveNestedContainerFields(Class<?> clazz) {
+        if (clazz == null || clazz == Object.class) return EMPTY_FIELDS;
+        List<Field> nested = new ArrayList<>(2);
+        Class<?> curr = clazz;
+        while (curr != null && curr != Object.class) {
+            for (String name : NESTED_CONTAINER_FIELD_NAMES) {
+                try {
+                    Field f = curr.getDeclaredField(name);
+                    f.setAccessible(true);
+                    nested.add(f);
+                } catch (NoSuchFieldException ignored) {
+                }
+            }
+            if (!nested.isEmpty()) {
+                break;
+            }
+            curr = curr.getSuperclass();
+        }
+        return nested.isEmpty() ? EMPTY_FIELDS : nested.toArray(new Field[0]);
+    }
+
+    /**
+     * 极速 O(1) 提取 UIN / UID：
+     * 彻底废弃 40+ 候选字段与 16 个 getter 的循环扫描及 depth+1 递归，建立 NT 核心类映射字典与 Class->Field 映射缓存
+     */
+    public static String extractRawIdFromObject(Object obj) {
+        if (obj == null) return null;
+        if (obj instanceof View || obj instanceof Context || obj instanceof Drawable || obj instanceof android.content.res.Resources) {
+            return null;
+        }
 
         if (obj instanceof String) {
             String str = ((String) obj).trim();
@@ -334,92 +456,275 @@ public class CustomAvatarFeature extends BaseFeature {
             return null;
         }
 
-        String[] possibleFields = {
-                "uin", "uid", "userUin", "peerUin", "peerUid", "senderUin", "senderUid",
-                "memberUin", "troopMemberUin", "mUin", "curUin", "avatarUrl", "hostUin", "qzone_uin",
-                "to_uin", "toUin", "cardUin", "targetUin", "key_uin",
-                "contactInfo", "recentContactInfo", "info", "user", "userInfo", "cellUserInfo",
-                "feedData", "commInfo", "userKey", "feedUser", "account", "friend", "member",
-                "data", "mData", "item", "mItem", "feed", "mFeed", "businessFeedData", "mBusinessFeedData",
-                "d", "a", "b"
-        };
-        for (String f : possibleFields) {
-            try {
-                Field field = XposedHelpers.findFieldIfExists(obj.getClass(), f);
-                if (field != null) {
-                    field.setAccessible(true);
-                    Object val = field.get(obj);
-                    if (val != null && !(val instanceof View) && !(val instanceof Context) && !(val instanceof Drawable) && !(val instanceof android.content.res.Resources)) {
-                        String extracted = extractRawIdFromObject(val, depth + 1);
-                        if (extracted != null) {
-                            tryLearnAvatarUrl(obj, extracted);
-                            return extracted;
-                        }
-                    }
+        String className = obj.getClass().getName();
+        if (className.contains("RecentContactInfo")) {
+            String id = extractIdFromRecentContactInfo(obj);
+            if (id != null) {
+                tryLearnAvatarUrl(obj, id);
+                return id;
+            }
+        }
+        if (className.contains("itemdata") || className.contains("RecentContactItem")) {
+            Object recentInfo = extractRecentContactInfoFromItem(obj);
+            if (recentInfo != null) {
+                String id = extractIdFromRecentContactInfo(recentInfo);
+                if (id != null) {
+                    tryLearnAvatarUrl(obj, id);
+                    return id;
                 }
-            } catch (Throwable ignored) {
             }
         }
 
-        String[] possibleGetters = {
-                "getUin", "getUid", "getPeerUin", "getSenderUin", "getMemberUin",
-                "getContactInfo", "getRecentContactInfo", "getUserInfo", "getUser",
-                "getCellUserInfo", "getFeedData", "getCommInfo", "getAuthor", "getAccount",
-                "getData", "getItem", "getFeed"
-        };
-        for (String g : possibleGetters) {
+        Class<?> clazz = obj.getClass();
+        Field[] idFields = sClassIdFieldsCache.get(clazz);
+        if (idFields == null) {
+            idFields = resolveClassIdFields(clazz);
+            sClassIdFieldsCache.put(clazz, idFields);
+        }
+
+        for (Field f : idFields) {
             try {
-                Method m = XposedHelpers.findMethodExactIfExists(obj.getClass(), g);
-                if (m != null) {
-                    m.setAccessible(true);
-                    Object val = m.invoke(obj);
-                    if (val != null && !(val instanceof View) && !(val instanceof Context) && !(val instanceof Drawable) && !(val instanceof android.content.res.Resources)) {
-                        String extracted = extractRawIdFromObject(val, depth + 1);
-                        if (extracted != null) {
-                            tryLearnAvatarUrl(obj, extracted);
-                            return extracted;
-                        }
+                Object val = f.get(obj);
+                if (val instanceof String) {
+                    String str = ((String) val).trim();
+                    if (isValidId(str)) {
+                        tryLearnAvatarUrl(obj, str);
+                        return str;
+                    }
+                } else if (val instanceof Number) {
+                    long num = ((Number) val).longValue();
+                    if (num > 10000L && num < 4294967295L) {
+                        String str = String.valueOf(num);
+                        tryLearnAvatarUrl(obj, str);
+                        return str;
                     }
                 }
-            } catch (Throwable ignored) {
+            } catch (Exception e) {
+                AppLogger.d(TAG, "extractRawIdFromObject 读取字段安全跳过: " + e.getMessage());
             }
         }
 
-        try {
-            for (java.lang.reflect.Field field : getCachedDeclaredFields(obj.getClass())) {
-                try {
-                    Object val = field.get(obj);
-                    if (val != null && !(val instanceof View) && !(val instanceof Context) && !(val instanceof Drawable) && !(val instanceof android.content.res.Resources)) {
-                        String extracted = extractRawIdFromObject(val, depth + 1);
-                        if (extracted != null) {
-                            tryLearnAvatarUrl(obj, extracted);
-                            return extracted;
-                        }
+        // 仅当直接身份字段未命中时，单层检查已知容器字段（杜绝全对象图递归与多层下钻）
+        Field[] nestedFields = sClassNestedFieldsCache.get(clazz);
+        if (nestedFields == null) {
+            nestedFields = resolveNestedContainerFields(clazz);
+            sClassNestedFieldsCache.put(clazz, nestedFields);
+        }
+
+        for (Field nf : nestedFields) {
+            try {
+                Object sub = nf.get(obj);
+                if (sub != null && sub != obj && !(sub instanceof View) && !(sub instanceof Context) && !(sub instanceof Drawable)) {
+                    String extracted = extractRawIdFromObject(sub);
+                    if (extracted != null) {
+                        tryLearnAvatarUrl(obj, extracted);
+                        return extracted;
                     }
-                } catch (Throwable ignored) {
                 }
+            } catch (Exception e) {
+                AppLogger.d(TAG, "extractRawIdFromObject 读取嵌套容器安全跳过: " + e.getMessage());
             }
-        } catch (Throwable t) {
-            AppLogger.d(TAG, "extractRawIdFromObject 深度反射安全跳过: " + t.getMessage());
         }
 
         return null;
     }
 
+    public static String extractRawIdFromObject(Object obj, int depth) {
+        return extractRawIdFromObject(obj);
+    }
+
+    private static Object extractRecentContactInfoFromItem(Object obj) {
+        if (obj == null) return null;
+        Class<?> clazz = obj.getClass();
+        // 1. 无参方法 s()
+        try {
+            Method mS = XposedHelpers.findMethodExactIfExists(clazz, "s");
+            if (mS != null) {
+                mS.setAccessible(true);
+                Object res = mS.invoke(obj);
+                if (res != null) return res;
+            }
+        } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+        try {
+            for (Method m : clazz.getMethods()) {
+                if ("s".equals(m.getName()) && m.getParameterTypes().length == 0) {
+                    m.setAccessible(true);
+                    Object res = m.invoke(obj);
+                    if (res != null) return res;
+                }
+            }
+        } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+
+        // 2. 字段 c
+        try {
+            Field fC = XposedHelpers.findFieldIfExists(clazz, "c");
+            if (fC != null) {
+                fC.setAccessible(true);
+                Object val = fC.get(obj);
+                if (val != null) {
+                    if (val.getClass().getName().contains("RecentContactInfo")) {
+                        return val;
+                    }
+                    try {
+                        Field subC = XposedHelpers.findFieldIfExists(val.getClass(), "c");
+                        if (subC != null) {
+                            subC.setAccessible(true);
+                            Object subVal = subC.get(val);
+                            if (subVal != null && subVal.getClass().getName().contains("RecentContactInfo")) {
+                                return subVal;
+                            }
+                        }
+                    } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+                    return val;
+                }
+            }
+        } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+
+        // 3. 查找类型为 RecentContactInfo 的字段
+        Class<?> curr = clazz;
+        while (curr != null && curr != Object.class) {
+            for (Field f : curr.getDeclaredFields()) {
+                if (f.getType().getName().contains("RecentContactInfo")) {
+                    try {
+                        f.setAccessible(true);
+                        Object val = f.get(obj);
+                        if (val != null) return val;
+                    } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+                }
+            }
+            curr = curr.getSuperclass();
+        }
+        return null;
+    }
+
+    private static String extractIdFromRecentContactInfo(Object info) {
+        if (info == null) return null;
+        long peerUin = 0L;
+        String peerUid = null;
+        long senderUin = 0L;
+        String senderUid = null;
+
+        try {
+            Field fPeerUin = XposedHelpers.findFieldIfExists(info.getClass(), "peerUin");
+            if (fPeerUin != null) {
+                fPeerUin.setAccessible(true);
+                Object v = fPeerUin.get(info);
+                if (v instanceof Number) peerUin = ((Number) v).longValue();
+            }
+        } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+        if (peerUin == 0L) {
+            try {
+                Method mPeerUin = XposedHelpers.findMethodExactIfExists(info.getClass(), "getPeerUin");
+                if (mPeerUin != null) {
+                    mPeerUin.setAccessible(true);
+                    Object v = mPeerUin.invoke(info);
+                    if (v instanceof Number) peerUin = ((Number) v).longValue();
+                }
+            } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+        }
+
+        try {
+            Field fPeerUid = XposedHelpers.findFieldIfExists(info.getClass(), "peerUid");
+            if (fPeerUid != null) {
+                fPeerUid.setAccessible(true);
+                Object v = fPeerUid.get(info);
+                if (v instanceof String) peerUid = (String) v;
+            }
+        } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+        if (peerUid == null) {
+            try {
+                Method mPeerUid = XposedHelpers.findMethodExactIfExists(info.getClass(), "getPeerUid");
+                if (mPeerUid != null) {
+                    mPeerUid.setAccessible(true);
+                    Object v = mPeerUid.invoke(info);
+                    if (v instanceof String) peerUid = (String) v;
+                }
+            } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+        }
+
+        try {
+            Field fSenderUin = XposedHelpers.findFieldIfExists(info.getClass(), "senderUin");
+            if (fSenderUin != null) {
+                fSenderUin.setAccessible(true);
+                Object v = fSenderUin.get(info);
+                if (v instanceof Number) senderUin = ((Number) v).longValue();
+            }
+        } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+        if (senderUin == 0L) {
+            try {
+                Method mSenderUin = XposedHelpers.findMethodExactIfExists(info.getClass(), "getSenderUin");
+                if (mSenderUin != null) {
+                    mSenderUin.setAccessible(true);
+                    Object v = mSenderUin.invoke(info);
+                    if (v instanceof Number) senderUin = ((Number) v).longValue();
+                }
+            } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+        }
+
+        try {
+            Field fSenderUid = XposedHelpers.findFieldIfExists(info.getClass(), "senderUid");
+            if (fSenderUid != null) {
+                fSenderUid.setAccessible(true);
+                Object v = fSenderUid.get(info);
+                if (v instanceof String) senderUid = (String) v;
+            }
+        } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+        if (senderUid == null) {
+            try {
+                Method mSenderUid = XposedHelpers.findMethodExactIfExists(info.getClass(), "getSenderUid");
+                if (mSenderUid != null) {
+                    mSenderUid.setAccessible(true);
+                    Object v = mSenderUid.invoke(info);
+                    if (v instanceof String) senderUid = (String) v;
+                }
+            } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+        }
+
+        if (peerUin > 10000L && peerUid != null && !peerUid.isEmpty()) {
+            UidUinHelper.bindUinAndUid(String.valueOf(peerUin), peerUid);
+        }
+        if (senderUin > 10000L && senderUid != null && !senderUid.isEmpty()) {
+            UidUinHelper.bindUinAndUid(String.valueOf(senderUin), senderUid);
+        }
+
+        if (peerUin > 10000L) return String.valueOf(peerUin);
+        if (peerUid != null && isValidId(peerUid)) return peerUid;
+        if (senderUin > 10000L) return String.valueOf(senderUin);
+        if (senderUid != null && isValidId(senderUid)) return senderUid;
+        return null;
+    }
+
     private static void tryLearnAvatarUrl(Object obj, String uin) {
         if (obj == null || uin == null) return;
-        String[] urlFields = {"avatarUrl", "logo", "iconUrl", "url", "headUrl"};
-        for (String f : urlFields) {
-            try {
-                Field field = XposedHelpers.findFieldIfExists(obj.getClass(), f);
-                if (field != null) {
-                    field.setAccessible(true);
-                    Object u = field.get(obj);
-                    if (u instanceof String) {
-                        learnOidbToken((String) u, uin);
+        Class<?> clazz = obj.getClass();
+        Field[] urlFields = sClassUrlFieldsCache.get(clazz);
+        if (urlFields == null) {
+            List<Field> matched = new ArrayList<>(1);
+            Class<?> curr = clazz;
+            while (curr != null && curr != Object.class) {
+                for (String name : URL_FIELD_NAMES) {
+                    try {
+                        Field f = curr.getDeclaredField(name);
+                        f.setAccessible(true);
+                        matched.add(f);
+                    } catch (NoSuchFieldException ignored) {
                     }
                 }
-            } catch (Throwable ignored) {
+                if (!matched.isEmpty()) break;
+                curr = curr.getSuperclass();
+            }
+            urlFields = matched.isEmpty() ? EMPTY_FIELDS : matched.toArray(new Field[0]);
+            sClassUrlFieldsCache.put(clazz, urlFields);
+        }
+
+        for (Field f : urlFields) {
+            try {
+                Object u = f.get(obj);
+                if (u instanceof String) {
+                    learnOidbToken((String) u, uin);
+                }
+            } catch (Exception e) {
+                AppLogger.d(TAG, "tryLearnAvatarUrl 读取URL安全跳过: " + e.getMessage());
             }
         }
     }
@@ -487,58 +792,194 @@ public class CustomAvatarFeature extends BaseFeature {
     }
 
     /**
-     * 核心辅助：为头像宿主容器挂载防篡改覆盖层（彻底消除 OnLayoutChangeListener，杜绝无限布局死循环与卡顿）
+     * 递归清除整棵子树的受控 Tag ([P1-01])
+     */
+    public static void clearTagRecursively(View v, int tagKey) {
+        if (v == null) return;
+        v.setTag(tagKey, null);
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            int count = vg.getChildCount();
+            for (int i = 0; i < count; i++) {
+                clearTagRecursively(vg.getChildAt(i), tagKey);
+            }
+        }
+    }
+
+    /**
+     * 头像控件物理特征判定 ([P0-01])：
+     * 匹配物理特征：ImageView 实例，宽度/高度在 35dp~55dp 范围内（通过 getLayoutParams() 或 getWidth()），或类名包含 Avatar / ImageView / Round
+     */
+    private static boolean isAvatarPhysicalMatch(View v) {
+        if (!(v instanceof ImageView)) return false;
+        ImageView iv = (ImageView) v;
+        String cls = iv.getClass().getName();
+        if (cls.contains("Badge") || cls.contains("Vip") || cls.contains("Level")
+                || cls.contains("Arrow") || cls.contains("Status") || cls.contains("Icon")) {
+            return false;
+        }
+        if (cls.contains("Avatar") || cls.contains("Round") || cls.contains("Face") || cls.contains("Head")) {
+            return true;
+        }
+
+        float density = 3.0f;
+        try {
+            Resources res = iv.getResources();
+            if (res != null) {
+                density = res.getDisplayMetrics().density;
+            }
+        } catch (Throwable ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+        int minPx = (int) (32 * density);
+        int maxPx = (int) (58 * density);
+
+        int w = iv.getWidth();
+        int h = iv.getHeight();
+        if (w >= minPx && w <= maxPx && (h <= 0 || (h >= minPx && h <= maxPx))) {
+            return true;
+        }
+        ViewGroup.LayoutParams lp = iv.getLayoutParams();
+        if (lp != null) {
+            int lpW = lp.width;
+            int lpH = lp.height;
+            if (lpW >= minPx && lpW <= maxPx && (lpH <= 0 || (lpH >= minPx && lpH <= maxPx))) {
+                return true;
+            }
+        }
+        return cls.contains("ImageView");
+    }
+
+    /**
+     * 在指定视图树中根据物理特征递归查找头像 ImageView
+     */
+    private static ImageView findAvatarImageView(View root) {
+        if (root == null) return null;
+        if (root instanceof ImageView) {
+            if (isAvatarPhysicalMatch(root)) {
+                return (ImageView) root;
+            }
+        }
+        if (root instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) root;
+            ImageView bestSizeMatch = null;
+            ImageView bestNameMatch = null;
+            ImageView fallback = null;
+            for (View child : findAllViews(vg)) {
+                if (child instanceof ImageView) {
+                    ImageView iv = (ImageView) child;
+                    String cls = iv.getClass().getName();
+                    if (cls.contains("Badge") || cls.contains("Vip") || cls.contains("Level")
+                            || cls.contains("Arrow") || cls.contains("Status") || cls.contains("Icon")) {
+                        continue;
+                    }
+                    if (cls.contains("Avatar") || cls.contains("Round") || cls.contains("Face") || cls.contains("Head")) {
+                        return iv;
+                    }
+                    float density = 3.0f;
+                    try {
+                        Resources res = iv.getResources();
+                        if (res != null) density = res.getDisplayMetrics().density;
+                    } catch (Throwable ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+                    int minPx = (int) (32 * density);
+                    int maxPx = (int) (58 * density);
+                    int w = iv.getWidth();
+                    ViewGroup.LayoutParams lp = iv.getLayoutParams();
+                    int lpW = (lp != null) ? lp.width : 0;
+                    if ((w >= minPx && w <= maxPx) || (lpW >= minPx && lpW <= maxPx)) {
+                        if (bestSizeMatch == null) bestSizeMatch = iv;
+                    } else if (cls.contains("ImageView")) {
+                        if (bestNameMatch == null) bestNameMatch = iv;
+                    } else {
+                        if (fallback == null) fallback = iv;
+                    }
+                }
+            }
+            if (bestSizeMatch != null) return bestSizeMatch;
+            if (bestNameMatch != null) return bestNameMatch;
+            if (fallback != null) return fallback;
+        }
+        return null;
+    }
+
+    private static final java.util.Set<Class<?>> sCanvasHookedClasses = Collections.synchronizedSet(new java.util.HashSet<>());
+
+    private static void ensureDispatchDrawHooked(Class<?> clazz) {
+        if (clazz == null || clazz == ViewGroup.class || clazz == View.class) return;
+        if (!sCanvasHookedClasses.add(clazz)) return;
+        try {
+            Method m = XposedHelpers.findMethodExactIfExists(clazz, "dispatchDraw", Canvas.class);
+            if (m == null) {
+                m = XposedHelpers.findMethodExactIfExists(clazz, "onDraw", Canvas.class);
+            }
+            if (m != null && sHookedMethodSet.add(m)) {
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        if (!isEnabledRuntime()) return;
+                        View v = (View) param.thisObject;
+                        Object tag = v.getTag(ID_CUSTOM_AVATAR_TAG);
+                        if (tag instanceof String) {
+                            String targetId = (String) tag;
+                            String customPath = RemoteConfigHelper.getCustomAvatarPath(targetId);
+                            if (customPath != null) {
+                                Bitmap bm = getOrCreateCircleBitmap(targetId, customPath);
+                                if (bm != null && param.args != null && param.args.length > 0 && param.args[0] instanceof Canvas) {
+                                    Canvas canvas = (Canvas) param.args[0];
+                                    int w = v.getWidth();
+                                    int h = v.getHeight();
+                                    if (w > 0 && h > 0) {
+                                        Rect r = sDrawRect.get();
+                                        r.set(0, 0, w, h);
+                                        canvas.drawBitmap(bm, null, r, null);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            AppLogger.d(TAG, "ensureDispatchDrawHooked 安全跳过: " + clazz.getName() + ", " + t.getMessage());
+        }
+    }
+
+    /**
+     * 核心辅助：为头像宿主容器设置自定义头像 ([P1-02] 彻底废除滚动生命周期内的 addView/removeView，保障 120Hz)
      */
     private static void applyOverlayToContainer(ViewGroup vg, String targetId, Bitmap circleBm) {
         if (vg == null) return;
 
         if (targetId == null || circleBm == null) {
-            // 未命中受控目标或一键复原，彻底清除状态Tag并从父容器物理移除覆盖层
+            // 未命中受控目标或一键复原，彻底清除状态Tag并定向清空残留位图 ([P1-01])
             vg.setTag(ID_CUSTOM_AVATAR_TAG, null);
-            View overlay = vg.findViewWithTag(TAG_OVERLAY_VIEW);
-            if (overlay != null) {
-                overlay.setVisibility(View.GONE);
-                try {
-                    vg.removeView(overlay);
-                } catch (Exception e) {
-                    AppLogger.d(TAG, "removeView 安全跳过: " + e.getMessage());
+            clearTagRecursively(vg, ID_CUSTOM_AVATAR_TAG);
+            clearTagRecursively(vg, com.emoji.reactor.util.QQConstants.ID_CUSTOM_AVATAR_TAG);
+
+            for (ImageView iv : findAllImageViews(vg)) {
+                if (iv.getTag(ID_CUSTOM_AVATAR_TAG) != null) {
+                    iv.setTag(ID_CUSTOM_AVATAR_TAG, null);
+                    iv.setImageDrawable(null);
                 }
             }
+            vg.postInvalidate();
             return;
         }
 
+        // [P1-01 状态机严格时序]：先清容器历史残余，再为目标打标设图，杜绝自身抹杀
+        clearTagRecursively(vg, ID_CUSTOM_AVATAR_TAG);
+        clearTagRecursively(vg, com.emoji.reactor.util.QQConstants.ID_CUSTOM_AVATAR_TAG);
+
         vg.setTag(ID_CUSTOM_AVATAR_TAG, targetId);
 
-        // 挂载顶层绝对防篡改 Overlay ImageView
-        ImageView overlay = (ImageView) vg.findViewWithTag(TAG_OVERLAY_VIEW);
-        if (overlay == null) {
-            overlay = new ImageView(vg.getContext());
-            overlay.setTag(TAG_OVERLAY_VIEW);
-            overlay.setScaleType(ImageView.ScaleType.FIT_XY);
-            overlay.setClickable(false); // 点击事件透传给底层宿主
-            ViewGroup.LayoutParams lp = null;
-            try {
-                Object generated = XposedHelpers.callMethod(vg, "generateLayoutParams", new ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
-                if (generated instanceof ViewGroup.LayoutParams) {
-                    lp = (ViewGroup.LayoutParams) generated;
-                }
-            } catch (Exception e) {
-                AppLogger.d(TAG, "generateLayoutParams 安全跳过: " + e.getMessage());
-            }
-            if (lp == null) {
-                lp = new ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT);
-            }
-            vg.addView(overlay, lp);
-        }
-        overlay.setImageBitmap(circleBm);
-        overlay.setVisibility(View.VISIBLE);
-        int childCount = vg.getChildCount();
-        if (childCount > 0 && vg.getChildAt(childCount - 1) != overlay) {
-            overlay.bringToFront();
+        // 查找目标容器既有头像 ImageView 直接设图，绝不在滚动生命周期内 addView/removeView
+        ImageView avatarIv = findAvatarImageView(vg);
+        if (avatarIv != null) {
+            avatarIv.setTag(ID_CUSTOM_AVATAR_TAG, targetId);
+            avatarIv.setImageBitmap(circleBm);
+            avatarIv.postInvalidate();
+        } else {
+            // 若无子 ImageView 则由 dispatchDraw 纯 Canvas 绘制，绝不改变视图树拓扑
+            ensureDispatchDrawHooked(vg.getClass());
+            vg.postInvalidate();
         }
     }
 
@@ -549,6 +990,13 @@ public class CustomAvatarFeature extends BaseFeature {
             if (obj.getClass().getName().contains("Lazy")) {
                 Object val = XposedHelpers.callMethod(obj, "getValue");
                 if (val instanceof View) return (View) val;
+            } else {
+                Method getValueMethod = XposedHelpers.findMethodExactIfExists(obj.getClass(), "getValue");
+                if (getValueMethod != null) {
+                    getValueMethod.setAccessible(true);
+                    Object val = getValueMethod.invoke(obj);
+                    if (val instanceof View) return (View) val;
+                }
             }
         } catch (Exception e) {
             AppLogger.d(TAG, "unpackView 安全跳过: " + e.getMessage());
@@ -609,9 +1057,8 @@ public class CustomAvatarFeature extends BaseFeature {
                     }
                     if (urlStr == null || urlStr.isEmpty()) return;
 
-                    // 头像特征前置过滤：必须包含官方头像特征域名或路径，严禁拦截聊天普通图片
-                    boolean isAvatarUrl = urlStr.contains("qlogo") || urlStr.contains("avatar") 
-                            || urlStr.contains("head") || urlStr.contains("face");
+                    // 头像特征前置过滤：包含官方头像特征域名或路径，严禁拦截聊天普通图片
+                    boolean isAvatarUrl = urlStr.contains("qlogo") || urlStr.contains("avatar") || urlStr.contains("head") || urlStr.contains("face");
                     boolean isChatPic = urlStr.contains("gchatpic") || urlStr.contains("c2cpic") 
                             || urlStr.contains("chatthumb") || urlStr.contains("offpic");
                     if (!isAvatarUrl || isChatPic) return;
@@ -744,10 +1191,70 @@ public class CustomAvatarFeature extends BaseFeature {
                 "com.tencent.mobileqq.avatar.dynamicavatar.DynamicAvatarView"
         };
 
+        XC_MethodHook setImageHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                if (Boolean.TRUE.equals(sIsSettingCustomAvatar.get())) return;
+                if (!isEnabledRuntime()) return;
+                Object thisObj = param.thisObject;
+                if (!(thisObj instanceof View)) return;
+                View v = (View) thisObj;
+                Object tag = v.getTag(ID_CUSTOM_AVATAR_TAG);
+                if (tag == null) {
+                    // Tag 为 null 时彻底放行
+                    return;
+                }
+                if (tag instanceof String) {
+                    String targetId = (String) tag;
+                    String customPath = RemoteConfigHelper.getCustomAvatarPath(targetId);
+                    if (customPath != null) {
+                        Bitmap circleBm = getOrCreateCircleBitmap(targetId, customPath);
+                        if (circleBm != null) {
+                            sIsSettingCustomAvatar.set(Boolean.TRUE);
+                            try {
+                                if ("setImageBitmap".equals(param.method.getName())) {
+                                    param.args[0] = circleBm;
+                                } else if ("setImageDrawable".equals(param.method.getName())) {
+                                    param.args[0] = new BitmapDrawable(v.getResources(), circleBm);
+                                }
+                            } finally {
+                                sIsSettingCustomAvatar.remove();
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
         for (String clsName : viewClasses) {
             try {
                 Class<?> clazz = XposedHelpers.findClassIfExists(clsName, cl);
                 if (clazz == null) continue;
+
+                for (Method m : clazz.getMethods()) {
+                    String mName = m.getName();
+                    if ("setImageDrawable".equals(mName) && m.getParameterTypes().length == 1 && Drawable.class.isAssignableFrom(m.getParameterTypes()[0])) {
+                        if (sHookedMethodSet.add(m)) {
+                            XposedBridge.hookMethod(m, setImageHook);
+                        }
+                    } else if ("setImageBitmap".equals(mName) && m.getParameterTypes().length == 1 && Bitmap.class.isAssignableFrom(m.getParameterTypes()[0])) {
+                        if (sHookedMethodSet.add(m)) {
+                            XposedBridge.hookMethod(m, setImageHook);
+                        }
+                    }
+                }
+                for (Method m : clazz.getDeclaredMethods()) {
+                    String mName = m.getName();
+                    if ("setImageDrawable".equals(mName) && m.getParameterTypes().length == 1 && Drawable.class.isAssignableFrom(m.getParameterTypes()[0])) {
+                        if (sHookedMethodSet.add(m)) {
+                            XposedBridge.hookMethod(m, setImageHook);
+                        }
+                    } else if ("setImageBitmap".equals(mName) && m.getParameterTypes().length == 1 && Bitmap.class.isAssignableFrom(m.getParameterTypes()[0])) {
+                        if (sHookedMethodSet.add(m)) {
+                            XposedBridge.hookMethod(m, setImageHook);
+                        }
+                    }
+                }
 
                 XC_MethodHook viewMethodHook = new XC_MethodHook() {
                     @Override
@@ -784,12 +1291,27 @@ public class CustomAvatarFeature extends BaseFeature {
                                     return;
                                 }
                             } else {
-                                // 视图复用清理：该视图被复用给普通未配置好友，彻底隐藏清除覆盖层！
+                                // 视图复用清理：该视图被复用给普通未配置好友，彻底隐藏清除并清空残留位图！
                                 if (v instanceof ViewGroup) {
                                     applyOverlayToContainer((ViewGroup) v, null, null);
                                 } else if (v instanceof ImageView) {
                                     v.setTag(ID_CUSTOM_AVATAR_TAG, null);
+                                    ((ImageView) v).setImageDrawable(null);
                                 }
+                            }
+                        } else {
+                            // [P1-1 修复] rawId 提取失败（QQ 版本变动字段改名等）时清理残留 Tag，防幽灵串图。
+                            // viewMethodHook 仅挂在数据绑定方法（y/z/load/bind/update/setAvatar/setFace），
+                            // dispatchDraw 等绘制方法由 canvasDrawHook 单独处理并 continue 跳过，故此处清理安全。
+                            Object staleTag = v.getTag(ID_CUSTOM_AVATAR_TAG);
+                            if (staleTag != null) {
+                                v.setTag(ID_CUSTOM_AVATAR_TAG, null);
+                                if (v instanceof ViewGroup) {
+                                    applyOverlayToContainer((ViewGroup) v, null, null);
+                                } else if (v instanceof ImageView) {
+                                    ((ImageView) v).setImageDrawable(null);
+                                }
+                                AppLogger.d(TAG, "【QQProAvatarView rawId提取失败清理残留Tag】防幽灵串图");
                             }
                         }
                     }
@@ -817,7 +1339,9 @@ public class CustomAvatarFeature extends BaseFeature {
                                     int w = v.getWidth();
                                     int h = v.getHeight();
                                     if (w > 0 && h > 0) {
-                                        canvas.drawBitmap(bm, null, new Rect(0, 0, w, h), null);
+                                        Rect r = sDrawRect.get();
+                                        r.set(0, 0, w, h);
+                                        canvas.drawBitmap(bm, null, r, null);
                                     }
                                 }
                             }
@@ -827,7 +1351,12 @@ public class CustomAvatarFeature extends BaseFeature {
 
                 for (Method m : clazz.getDeclaredMethods()) {
                     String mName = m.getName();
-                    if ("dispatchDraw".equals(mName)) {
+                    // [P1-03 回写覆盖修复·核心] canvasDrawHook 必须同时挂 dispatchDraw/onDraw/draw。
+                    // 原 implementation 仅挂 dispatchDraw，但 QQProAvatarView/QQProAvatarLayerImageView 用 onDraw 绘制头像 drawable，
+                    // 且 QQ 异步头像加载回写时用重写的自定义设图方法（绕过父类 setImageBitmap/setImageDrawable，imgHook 拦不到），
+                    // 导致 bindHook 设的自定义图被 QQ 原图覆盖（用户看到"一瞬间自定义头像→改回原图"）。
+                    // 在 onDraw/draw 后据 Tag 重画自定义图，是唯一可靠的兜底覆盖。
+                    if ("dispatchDraw".equals(mName) || "onDraw".equals(mName) || "draw".equals(mName)) {
                         if (m.getParameterTypes().length == 1 && m.getParameterTypes()[0] == Canvas.class) {
                             XposedBridge.hookMethod(m, canvasDrawHook);
                         }
@@ -873,19 +1402,70 @@ public class CustomAvatarFeature extends BaseFeature {
                     String uinStr = null;
                     String uidStr = null;
 
+                    // 1. 优先从字段 i (AIOMsgItem) 中提取 MsgRecord (QQ NT 标准架构)
                     try {
-                        Object d = XposedHelpers.getObjectField(comp, "D");
-                        if (d instanceof String && !((String) d).isEmpty()) uinStr = (String) d;
+                        Field fI = XposedHelpers.findFieldIfExists(comp.getClass(), "i");
+                        Object msgItem = fI != null ? fI.get(comp) : null;
+                        if (msgItem == null && param.args != null) {
+                            for (Object arg : param.args) {
+                                if (arg != null && arg.getClass().getName().contains("AIOMsgItem")) {
+                                    msgItem = arg;
+                                    break;
+                                }
+                            }
+                        }
+                        if (msgItem != null) {
+                            Object msgRecord = null;
+                            try {
+                                msgRecord = XposedHelpers.callMethod(msgItem, "getMsgRecord");
+                            } catch (Exception e1) {
+                                try {
+                                    msgRecord = XposedHelpers.getObjectField(msgItem, "msgRecord");
+                                } catch (Exception e2) {
+                                    AppLogger.d(TAG, "从msgItem获取msgRecord安全跳过: " + e2.getMessage());
+                                }
+                            }
+                            if (msgRecord != null) {
+                                try {
+                                    long uin = XposedHelpers.getLongField(msgRecord, "senderUin");
+                                    if (uin > 10000L) {
+                                        uinStr = String.valueOf(uin);
+                                    } else {
+                                        uinStr = null;
+                                    }
+                                } catch (Exception ignored) {
+                                    uinStr = null;
+                                }
+                                try {
+                                    Object uid = XposedHelpers.getObjectField(msgRecord, "senderUid");
+                                    if (uid instanceof String && !((String) uid).isEmpty()) {
+                                        uidStr = (String) uid;
+                                    }
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        }
                     } catch (Exception e) {
-                        // 试探字段D
-                    }
-                    try {
-                        Object e = XposedHelpers.getObjectField(comp, "E");
-                        if (e instanceof String && !((String) e).isEmpty()) uidStr = (String) e;
-                    } catch (Exception ex) {
-                        // 试探字段E
+                        AppLogger.d(TAG, "从AIOMsgItem提取UIN/UID安全跳过: " + e.getMessage());
                     }
 
+                    // 2. 字段 D 与 E 兜底探测
+                    if (uinStr == null) {
+                        try {
+                            Object d = XposedHelpers.getObjectField(comp, "D");
+                            if (d instanceof String && !((String) d).isEmpty()) uinStr = (String) d;
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (uidStr == null) {
+                        try {
+                            Object e = XposedHelpers.getObjectField(comp, "E");
+                            if (e instanceof String && !((String) e).isEmpty()) uidStr = (String) e;
+                        } catch (Exception ignored) {
+                        }
+                    }
+
+                    // 3. 从方法参数兜底解包
                     if (uinStr == null && param.args != null) {
                         for (Object arg : param.args) {
                             uinStr = extractUinFromObject(arg);
@@ -900,44 +1480,70 @@ public class CustomAvatarFeature extends BaseFeature {
                     String targetId = (uinStr != null) ? uinStr : uidStr;
                     if (targetId == null) return;
 
-                    String customPath = RemoteConfigHelper.getCustomAvatarPath(targetId);
-
-                    View rootContainer = null;
+                    // 4. 定位头像视图：优先 z1()，次选字段 f (CommonImageView)，再选 y1()、B1()、h
+                    View avatarView = null;
                     try {
-                        rootContainer = unpackView(XposedHelpers.callMethod(comp, "B1"));
-                    } catch (Exception e) {
-                        // 试探B1
+                        Method mZ1 = XposedHelpers.findMethodExactIfExists(comp.getClass(), "z1");
+                        if (mZ1 != null) {
+                            mZ1.setAccessible(true);
+                            avatarView = unpackView(mZ1.invoke(comp));
+                        }
+                    } catch (Exception ignored) {
                     }
-                    if (rootContainer == null) {
+                    if (avatarView == null) {
                         try {
-                            rootContainer = unpackView(XposedHelpers.getObjectField(comp, "h"));
-                        } catch (Exception e) {
-                            // 试探h
+                            Field fF = XposedHelpers.findFieldIfExists(comp.getClass(), "f");
+                            if (fF != null) {
+                                fF.setAccessible(true);
+                                avatarView = unpackView(fF.get(comp));
+                            }
+                        } catch (Exception ignored) {
                         }
                     }
-                    if (rootContainer == null) {
+                    if (avatarView == null) {
                         try {
-                            rootContainer = unpackView(XposedHelpers.getObjectField(comp, "i"));
-                        } catch (Exception e) {
-                            // 试探i
+                            Method mY1 = XposedHelpers.findMethodExactIfExists(comp.getClass(), "y1");
+                            if (mY1 != null) {
+                                mY1.setAccessible(true);
+                                avatarView = unpackView(mY1.invoke(comp));
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (avatarView == null) {
+                        try {
+                            avatarView = unpackView(XposedHelpers.callMethod(comp, "B1"));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (avatarView == null) {
+                        try {
+                            avatarView = unpackView(XposedHelpers.getObjectField(comp, "h"));
+                        } catch (Exception ignored) {
                         }
                     }
 
-                    if (rootContainer != null) {
+                    if (avatarView != null) {
+                        // 为头像视图打上受控 ID Tag，即使后续被 NT ViewBindTarget 异步更新也能精准短路拦截！
+                        avatarView.setTag(ID_CUSTOM_AVATAR_TAG, targetId);
+                        if (uinStr != null) {
+                            avatarView.setTag(com.emoji.reactor.util.QQConstants.ID_CUSTOM_AVATAR_TAG, uinStr);
+                        }
+
+                        String customPath = RemoteConfigHelper.getCustomAvatarPath(targetId);
                         if (customPath != null) {
                             Bitmap circleBm = getOrCreateCircleBitmap(targetId, customPath);
                             if (circleBm != null) {
-                                if (rootContainer instanceof ViewGroup) {
-                                    applyOverlayToContainer((ViewGroup) rootContainer, targetId, circleBm);
-                                } else if (rootContainer instanceof ImageView) {
-                                    rootContainer.setTag(ID_CUSTOM_AVATAR_TAG, targetId);
-                                    ((ImageView) rootContainer).setImageBitmap(circleBm);
+                                if (avatarView instanceof ViewGroup) {
+                                    applyOverlayToContainer((ViewGroup) avatarView, targetId, circleBm);
+                                } else if (avatarView instanceof ImageView) {
+                                    ((ImageView) avatarView).setImageBitmap(circleBm);
                                 }
                                 AppLogger.i(TAG, "【成功替换气泡头像】ID=" + targetId + " -> " + customPath);
                             }
                         } else {
-                            if (rootContainer instanceof ViewGroup) {
-                                applyOverlayToContainer((ViewGroup) rootContainer, null, null);
+                            if (avatarView instanceof ViewGroup) {
+                                applyOverlayToContainer((ViewGroup) avatarView, null, null);
                             }
                         }
                     }
@@ -946,15 +1552,409 @@ public class CustomAvatarFeature extends BaseFeature {
 
             for (Method m : avatarCompClass.getDeclaredMethods()) {
                 String name = m.getName();
-                if ("A1".equals(name) || "R0".equals(name) || "V0".equals(name) || "handleUIState".equals(name)
-                        || "y2".equals(name) || "h2".equals(name)) {
+                if ("b1".equals(name) || "H1".equals(name) || "A1".equals(name)
+                        || "R0".equals(name) || "V0".equals(name) || "handleUIState".equals(name)
+                        || "y2".equals(name) || "h2".equals(name) || "onBindViewHolder".equals(name)
+                        || "loadAvatar".equals(name) || name.contains("bindAvatar")) {
                     XposedBridge.hookMethod(m, bindHook);
                 }
             }
-            AppLogger.i(TAG, "已成功挂载 AIOAvatarContentComponent 气泡头像探针！");
+            AppLogger.d(TAG, "已挂载 AIOAvatarContentComponent 气泡头像兼容探针！");
         } catch (Throwable t) {
-            AppLogger.e(TAG, "hookAioAvatarComponent 异常", t);
+            AppLogger.d(TAG, "hookAioAvatarComponent 兼容兜底跳过: " + t.getMessage());
         }
+    }
+
+    /**
+     * [P1-03] 底层 ImageView 设图切面防回写覆盖 (含 ThreadLocal 防重入死循环守卫)
+     * 无论底层异步解码框架何时完成回写，只要目标 View 打上受控 ID_TAG，自动覆写为圆形位图
+     */
+    private void hookImageViewSafe(ClassLoader cl) {
+        try {
+            Class<?>[] classes = {
+                    ImageView.class,
+                    XposedHelpers.findClassIfExists("com.tencent.widget.ThemeImageView", cl),
+                    XposedHelpers.findClassIfExists("com.tencent.mobileqq.widget.RoundImageView", cl),
+                    XposedHelpers.findClassIfExists("com.tencent.mobileqq.widget.CommonImageView", cl)
+            };
+
+            XC_MethodHook imgHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    if (Boolean.TRUE.equals(sIsSettingCustomAvatar.get())) return;
+                    if (!isEnabledRuntime()) return;
+                    Object thisObj = param.thisObject;
+                    if (!(thisObj instanceof ImageView)) return;
+                    ImageView iv = (ImageView) thisObj;
+                    AppLogger.logOnce(TAG, "imgHook触发", new Throwable("m=" + param.method.getName() + " cls=" + iv.getClass().getName() + " hasTag=" + (iv.getTag(ID_CUSTOM_AVATAR_TAG) != null)));
+                    Object tag = iv.getTag(ID_CUSTOM_AVATAR_TAG);
+                    if (!(tag instanceof String)) return;
+                    String targetId = (String) tag;
+                    String customPath = RemoteConfigHelper.getCustomAvatarPath(targetId);
+                    AppLogger.logOnce(TAG, "imgHook诊断", new Throwable("m=" + param.method.getName() + " cls=" + iv.getClass().getSimpleName() + " id=" + targetId + " path=" + customPath));
+                    if (customPath == null) return;
+                    Bitmap circleBm = getOrCreateCircleBitmap(targetId, customPath);
+                    if (circleBm == null) return;
+
+                    sIsSettingCustomAvatar.set(Boolean.TRUE);
+                    try {
+                        if ("setImageBitmap".equals(param.method.getName())) {
+                            param.args[0] = circleBm;
+                        } else if ("setImageDrawable".equals(param.method.getName())) {
+                            param.args[0] = new BitmapDrawable(iv.getResources(), circleBm);
+                        }
+                    } finally {
+                        sIsSettingCustomAvatar.remove();
+                    }
+                }
+            };
+
+            for (Class<?> clazz : classes) {
+                if (clazz == null) continue;
+                for (Method m : clazz.getDeclaredMethods()) {
+                    String mName = m.getName();
+                    if ("setImageDrawable".equals(mName) && m.getParameterTypes().length == 1 && Drawable.class.isAssignableFrom(m.getParameterTypes()[0])) {
+                        if (sHookedMethodSet.add(m)) {
+                            XposedBridge.hookMethod(m, imgHook);
+                        }
+                    } else if ("setImageBitmap".equals(mName) && m.getParameterTypes().length == 1 && Bitmap.class.isAssignableFrom(m.getParameterTypes()[0])) {
+                        if (sHookedMethodSet.add(m)) {
+                            XposedBridge.hookMethod(m, imgHook);
+                        }
+                    }
+                }
+            }
+            AppLogger.i(TAG, "已成功挂载 ImageView 底层防回写覆盖安全切面！");
+        } catch (Throwable t) {
+            AppLogger.d(TAG, "hookImageViewSafe 安全跳过: " + t.getMessage());
+        }
+    }
+
+    /**
+     * 防线 4A：AIO 气泡消息容器全量动态识别与物理定位 (AIOBubbleMsgItemVB)
+     * [P1-01] 动态解耦单字母 P，从 itemView 物理定位 35dp~55dp ImageView，执行严格时序状态机
+     * [P1-02] 阻断群聊 Native senderUin=0 脏数据，全链路反查与绑定
+     */
+    private void hookBubbleMsgItemVB(ClassLoader cl) {
+        try {
+            Class<?> bubbleVbClass = XposedHelpers.findClassIfExists(
+                    "com.tencent.mobileqq.aio.msglist.holder.AIOBubbleMsgItemVB", cl);
+            if (bubbleVbClass == null) return;
+
+            XC_MethodHook bindHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    if (!isEnabledRuntime()) return;
+                    Object target = param.thisObject;
+                    if (target == null) return;
+
+                    View rootView = null;
+                    try {
+                        Field fE = XposedHelpers.findFieldIfExists(target.getClass(), "e");
+                        if (fE != null) {
+                            fE.setAccessible(true);
+                            Object v = fE.get(target);
+                            if (v instanceof View) rootView = (View) v;
+                        }
+                    } catch (Throwable t) {
+                        AppLogger.d(TAG, "从字段 e 获取 rootView 安全跳过: " + t.getMessage());
+                    }
+                    if (rootView == null) {
+                        try {
+                            Field fItem = XposedHelpers.findFieldIfExists(target.getClass(), "itemView");
+                            if (fItem != null) {
+                                fItem.setAccessible(true);
+                                Object v = fItem.get(target);
+                                if (v instanceof View) rootView = (View) v;
+                            }
+                        } catch (Throwable t) {
+                            AppLogger.d(TAG, "从 itemView 获取 rootView 安全跳过: " + t.getMessage());
+                        }
+                    }
+                    if (!(rootView instanceof ViewGroup)) return;
+                    ViewGroup rootVg = (ViewGroup) rootView;
+
+                    Object aioMsgItem = null;
+                    if (param.args != null && param.args.length > 0) {
+                        for (Object arg : param.args) {
+                            if (arg != null && (arg.getClass().getName().contains("AIOMsgItem") || arg.getClass().getName().contains("msglist.a"))) {
+                                aioMsgItem = arg;
+                                break;
+                            }
+                        }
+                    }
+                    if (aioMsgItem == null) {
+                        try {
+                            Field fM = XposedHelpers.findFieldIfExists(target.getClass(), "m");
+                            if (fM != null) {
+                                fM.setAccessible(true);
+                                aioMsgItem = fM.get(target);
+                            }
+                        } catch (Throwable t) {
+                            AppLogger.d(TAG, "从字段 m 获取 aioMsgItem 安全跳过: " + t.getMessage());
+                        }
+                    }
+                    if (aioMsgItem == null) return;
+
+                    Object msgRecord = null;
+                    try {
+                        msgRecord = XposedHelpers.callMethod(aioMsgItem, "getMsgRecord");
+                    } catch (Throwable t) {
+                        try {
+                            msgRecord = XposedHelpers.getObjectField(aioMsgItem, "msgRecord");
+                        } catch (Throwable t2) {
+                            AppLogger.d(TAG, "获取 msgRecord 安全跳过: " + t2.getMessage());
+                        }
+                    }
+                    if (msgRecord == null) return;
+
+                    // 提取 senderUin 与 senderUid (群聊 0 号防御 [P1-02])
+                    String senderUinStr = null;
+                    String senderUidStr = null;
+                    try {
+                        long sUin = XposedHelpers.getLongField(msgRecord, "senderUin");
+                        if (sUin > 10000L) {
+                            senderUinStr = String.valueOf(sUin);
+                        }
+                    } catch (Throwable t) {
+                        AppLogger.d(TAG, "读取 senderUin 安全跳过: " + t.getMessage());
+                    }
+                    try {
+                        Object sUid = XposedHelpers.getObjectField(msgRecord, "senderUid");
+                        if (sUid instanceof String && !((String) sUid).trim().isEmpty()) {
+                            senderUidStr = ((String) sUid).trim();
+                        }
+                    } catch (Throwable t) {
+                        AppLogger.d(TAG, "读取 senderUid 安全跳过: " + t.getMessage());
+                    }
+
+                    if (senderUinStr != null && senderUidStr != null) {
+                        UidUinHelper.bindUinAndUid(senderUinStr, senderUidStr);
+                    } else if (senderUidStr != null && senderUinStr == null) {
+                        String revUin = UidUinHelper.getUinFromUid(senderUidStr);
+                        if (revUin != null && !revUin.isEmpty()) {
+                            senderUinStr = revUin;
+                        }
+                    }
+
+                    String targetId = (senderUinStr != null) ? senderUinStr : senderUidStr;
+                    AppLogger.d(TAG, "【AIO诊断】senderUin=" + senderUinStr + " senderUid=" + senderUidStr + " -> targetId=" + targetId);
+
+                    // [P1-01 状态机时序严格纠正]：
+                    // 步骤 1：先清除整棵子树历史残留 Tag (防止抹杀刚打的 Tag)
+                    clearTagRecursively(rootVg, ID_CUSTOM_AVATAR_TAG);
+                    clearTagRecursively(rootVg, com.emoji.reactor.util.QQConstants.ID_CUSTOM_AVATAR_TAG);
+
+                    // 步骤 2：定位气泡中的头像 ImageView (32dp ~ 58dp 物理匹配)
+                    ImageView avatarIv = findAvatarImageView(rootVg);
+                    if (avatarIv == null) return;
+
+                    if (targetId != null) {
+                        String customPath = RemoteConfigHelper.getCustomAvatarPath(targetId);
+                        AppLogger.d(TAG, "【AIO诊断】targetId=" + targetId + " customPath=" + customPath);
+                        if (customPath != null) {
+                            Bitmap circleBm = getOrCreateCircleBitmap(targetId, customPath);
+                            if (circleBm != null) {
+                                // 步骤 3：命中受控目标，为目标打 Tag 并设图
+                                rootVg.setTag(ID_CUSTOM_AVATAR_TAG, targetId);
+                                avatarIv.setTag(ID_CUSTOM_AVATAR_TAG, targetId);
+                                AppLogger.logOnce(TAG, "bindHook设Tag", new Throwable("cls=" + avatarIv.getClass().getName() + " id=" + targetId));
+                                avatarIv.setImageBitmap(circleBm);
+                                avatarIv.postInvalidate();
+                                AppLogger.i(TAG, "【AIO气泡头像绑定成功】ID=" + targetId);
+                                return;
+                            }
+                        }
+                    }
+
+                    // 步骤 4：非受控普通账号定向复用清空 (普通好友绝不抹白，防闪烁)
+                    avatarIv.setTag(ID_CUSTOM_AVATAR_TAG, null);
+                    rootVg.setTag(ID_CUSTOM_AVATAR_TAG, null);
+                }
+            };
+
+            // 动态扫描 AIOBubbleMsgItemVB 中参数类型包含 AIOMsgItem 的非抽象方法 (彻底脱钩单字母 P)
+            for (Method m : bubbleVbClass.getDeclaredMethods()) {
+                if (Modifier.isAbstract(m.getModifiers())) continue;
+                Class<?>[] pts = m.getParameterTypes();
+                if (pts.length == 1) {
+                    String pName = pts[0].getName();
+                    if (pName.contains("AIOMsgItem") || pName.contains("msglist.a")) {
+                        if (sHookedMethodSet.add(m)) {
+                            XposedBridge.hookMethod(m, bindHook);
+                            AppLogger.i(TAG, "已挂载 AIOBubbleMsgItemVB 消息绑定方法: " + m.getName());
+                        }
+                    }
+                } else if ("handleUIState".equals(m.getName()) && pts.length == 1) {
+                    if (sHookedMethodSet.add(m)) {
+                        XposedBridge.hookMethod(m, bindHook);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            AppLogger.d(TAG, "hookBubbleMsgItemVB 异常安全跳过: " + t.getMessage());
+        }
+    }
+
+    /**
+     * 防线 4.5：NT 全局异步头像加载框架拦截 (ViewBindTarget / AbsAvatarLoader)
+     * QQ NT 消息页面全面推行 com.tencent.qqnt.avatar 新框架，异步下载解码完成后调用 ViewBindTarget.l(Drawable)
+     * 在此切面进行精准短路与参数替换，彻底杜绝 QQ 旧头像覆盖！
+     */
+    private void hookNtAvatarFramework(ClassLoader cl) {
+        if (cl == null) return;
+
+        // 1. 精准拦截 ViewBindTarget.l(Drawable) 回调
+        try {
+            Class<?> viewBindTargetClass = XposedHelpers.findClassIfExists(
+                    "com.tencent.qqnt.avatar.impl.core.ViewBindTarget", cl);
+            if (viewBindTargetClass != null) {
+                XC_MethodHook targetHook = new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                        if (!isEnabledRuntime()) return;
+                        Object targetObj = param.thisObject;
+                        if (targetObj == null) return;
+
+                        View targetView = extractTargetViewFromBindTarget(targetObj);
+                        String targetId = null;
+                        if (targetView != null) {
+                            Object tag = targetView.getTag(ID_CUSTOM_AVATAR_TAG);
+                            if (tag instanceof String) {
+                                targetId = (String) tag;
+                            }
+                        }
+                        if (targetId == null) {
+                            targetId = extractRawIdFromObject(targetObj);
+                        }
+                        if (targetId == null && targetView != null) {
+                            targetId = extractRawIdFromObject(targetView);
+                        }
+
+                        if (targetId == null) return;
+
+                        String customPath = RemoteConfigHelper.getCustomAvatarPath(targetId);
+                        if (customPath != null) {
+                            Bitmap circleBm = getOrCreateCircleBitmap(targetId, customPath);
+                            if (circleBm != null) {
+                                Resources res = targetView != null ? targetView.getResources() : null;
+                                BitmapDrawable bd = new BitmapDrawable(res, circleBm);
+                                if (param.args != null && param.args.length > 0) {
+                                    param.args[0] = bd;
+                                }
+                                if (targetView instanceof ImageView) {
+                                    ((ImageView) targetView).setImageDrawable(bd);
+                                } else if (targetView instanceof ViewGroup) {
+                                    applyOverlayToContainer((ViewGroup) targetView, targetId, circleBm);
+                                }
+                                if (targetView != null) {
+                                    targetView.setTag(ID_CUSTOM_AVATAR_TAG, targetId);
+                                }
+                                AppLogger.i(TAG, "【ViewBindTarget 成功拦截并替换为自定义头像】targetId=" + targetId);
+                            }
+                        }
+                    }
+                };
+
+                for (Method m : viewBindTargetClass.getDeclaredMethods()) {
+                    String name = m.getName();
+                    Class<?>[] pts = m.getParameterTypes();
+                    if ((pts.length == 1 && Drawable.class.isAssignableFrom(pts[0]))
+                            || "l".equals(name) || "onResourceReady".equals(name) || "setDrawable".equals(name)) {
+                        if (sHookedMethodSet.add(m)) {
+                            XposedBridge.hookMethod(m, targetHook);
+                        }
+                    }
+                }
+                AppLogger.i(TAG, "已成功挂载 NT ViewBindTarget 异步头像注入探针！");
+            }
+        } catch (Exception e) {
+            AppLogger.d(TAG, "hook ViewBindTarget 安全跳过: " + e.getMessage());
+        }
+
+        // 2. 拦截 AbsAvatarLoader 相关解码与分发回调
+        try {
+            Class<?> absLoaderClass = XposedHelpers.findClassIfExists(
+                    "com.tencent.qqnt.avatar.impl.core.AbsAvatarLoader", cl);
+            if (absLoaderClass != null) {
+                XC_MethodHook loaderHook = new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                        if (!isEnabledRuntime()) return;
+                        if (param.args == null || param.args.length == 0) return;
+
+                        String targetId = null;
+                        for (Object arg : param.args) {
+                            if (arg == null) continue;
+                            targetId = extractRawIdFromObject(arg);
+                            if (targetId != null) break;
+                        }
+                        if (targetId == null) {
+                            targetId = extractRawIdFromObject(param.thisObject);
+                        }
+
+                        if (targetId == null) return;
+
+                        String customPath = RemoteConfigHelper.getCustomAvatarPath(targetId);
+                        if (customPath != null) {
+                            Bitmap circleBm = getOrCreateCircleBitmap(targetId, customPath);
+                            if (circleBm != null) {
+                                for (int i = 0; i < param.args.length; i++) {
+                                    if (param.args[i] instanceof Bitmap) {
+                                        param.args[i] = circleBm;
+                                        AppLogger.i(TAG, "【AbsAvatarLoader 成功替换内存Bitmap】targetId=" + targetId);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+                for (Method m : absLoaderClass.getDeclaredMethods()) {
+                    String name = m.getName();
+                    if ("a".equals(name) || "onAvatarLoaded".equals(name) || "dispatchAvatar".equals(name)) {
+                        if (sHookedMethodSet.add(m)) {
+                            XposedBridge.hookMethod(m, loaderHook);
+                        }
+                    }
+                }
+                AppLogger.i(TAG, "已成功挂载 NT AbsAvatarLoader 探针！");
+            }
+        } catch (Exception e) {
+            AppLogger.d(TAG, "hook AbsAvatarLoader 安全跳过: " + e.getMessage());
+        }
+    }
+
+    private static View extractTargetViewFromBindTarget(Object targetObj) {
+        if (targetObj == null) return null;
+        Class<?> curr = targetObj.getClass();
+        while (curr != null && curr != Object.class) {
+            try {
+                Method m = XposedHelpers.findMethodExactIfExists(curr, "getView");
+                if (m != null) {
+                    m.setAccessible(true);
+                    Object v = m.invoke(targetObj);
+                    if (v instanceof View) return (View) v;
+                }
+            } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+            try {
+                for (Field f : curr.getDeclaredFields()) {
+                    f.setAccessible(true);
+                    Object val = f.get(targetObj);
+                    if (val instanceof View) {
+                        return (View) val;
+                    } else if (val instanceof WeakReference) {
+                        Object ref = ((WeakReference<?>) val).get();
+                        if (ref instanceof View) {
+                            return (View) ref;
+                        }
+                    }
+                }
+            } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+            curr = curr.getSuperclass();
+        }
+        return null;
     }
 
     /**
@@ -983,7 +1983,10 @@ public class CustomAvatarFeature extends BaseFeature {
                             int w = v.getWidth();
                             int h = v.getHeight();
                             if (w > 0 && h > 0) {
-                                canvas.drawBitmap(bm, null, new Rect(0, 0, w, h), null);
+                                // [V-1 修复] 复用 ThreadLocal<Rect>，消除会话列表头像容器每帧 new Rect 的 GC 抖动
+                                Rect r = sDrawRect.get();
+                                r.set(0, 0, w, h);
+                                canvas.drawBitmap(bm, null, r, null);
                             }
                         }
                     }
@@ -1010,10 +2013,10 @@ public class CustomAvatarFeature extends BaseFeature {
                     }
                     Class<?>[] pTypes = m.getParameterTypes();
                     if (pTypes.length == 0) continue;
-                    // 关键性能优化：只有包含复杂对象参数的方法才可能携带联系人数据，剔除所有基础数据类型setter
+                    // 关键性能优化：只有包含复杂对象或引用参数的方法才可能携带联系人数据，放行所有引用类型参数（包含 String uid/uin）
                     boolean hasObjectParam = false;
                     for (Class<?> pType : pTypes) {
-                        if (!pType.isPrimitive() && pType != String.class) {
+                        if (!pType.isPrimitive()) {
                             hasObjectParam = true;
                             break;
                         }
@@ -1038,6 +2041,20 @@ public class CustomAvatarFeature extends BaseFeature {
 
                             // 关键守卫：仅当当前调用的方法明确携带了联系人数据对象时才处理；若是无数据关联的内部绘制/辅助方法，绝不误触
                             if (rawId == null) {
+                                // [P1-1 修复] rawId 提取失败（QQ 版本变动字段改名等）时，若视图残留受控 Tag 必须清理，
+                                // 杜绝视图从受控用户复用到普通用户时旧 Tag 残留 → recentCanvasDrawHook 只认 Tag 把旧用户头像盖在新用户头上（幽灵串图）。
+                                // 本 Hook 仅挂在数据绑定方法（dispatchDraw/onDraw/draw 已由 recentCanvasDrawHook 单独处理并 continue 跳过），
+                                // 故 rawId==null 即绑定方法未能提取 ID，清理是安全的。
+                                Object staleTag = targetView.getTag(ID_CUSTOM_AVATAR_TAG);
+                                if (staleTag != null) {
+                                    targetView.setTag(ID_CUSTOM_AVATAR_TAG, null);
+                                    if (targetView instanceof ViewGroup) {
+                                        applyOverlayToContainer((ViewGroup) targetView, null, null);
+                                    } else if (targetView instanceof ImageView) {
+                                        ((ImageView) targetView).setImageDrawable(null);
+                                    }
+                                    AppLogger.d(TAG, "【hookRecentChats rawId提取失败清理残留Tag】防幽灵串图");
+                                }
                                 return;
                             }
 
@@ -1077,6 +2094,74 @@ public class CustomAvatarFeature extends BaseFeature {
             } catch (Throwable t) {
                 AppLogger.d(TAG, "hookRecentChats 降级: " + clsName + ", " + t.getMessage());
             }
+        }
+
+        // 挂载 RecentContactItemHolder 会话列表核心 ViewHolder
+        try {
+            Class<?> holderClass = XposedHelpers.findClassIfExists(
+                    "com.tencent.qqnt.chats.core.adapter.holder.RecentContactItemHolder", cl);
+            if (holderClass != null) {
+                XC_MethodHook holderHook = new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        if (!isEnabledRuntime()) return;
+                        if (param.args == null || param.args.length == 0) return;
+                        Object target = param.thisObject;
+                        if (target == null) return;
+                        View itemView = null;
+                        if (target instanceof androidx.recyclerview.widget.RecyclerView.ViewHolder) {
+                            itemView = ((androidx.recyclerview.widget.RecyclerView.ViewHolder) target).itemView;
+                        } else {
+                            try {
+                                itemView = (View) XposedHelpers.getObjectField(target, "itemView");
+                            } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
+                        }
+                        if (itemView == null) return;
+
+                        Object item = param.args[0];
+                        String rawId = extractRawIdFromObject(item);
+                        if (rawId == null && param.args.length > 1) {
+                            for (int i = 1; i < param.args.length; i++) {
+                                rawId = extractRawIdFromObject(param.args[i]);
+                                if (rawId != null) break;
+                            }
+                        }
+                        if (rawId != null) {
+                            String custom = RemoteConfigHelper.getCustomAvatarPath(rawId);
+                            if (custom != null) {
+                                Bitmap bm = getOrCreateCircleBitmap(rawId, custom);
+                                if (bm != null) {
+                                    applyAvatarToRowView(itemView, rawId, bm);
+                                    AppLogger.i(TAG, "【RecentContactItemHolder 绑定成功】ID=" + rawId);
+                                }
+                            } else {
+                                clearAvatarFromRowView(itemView);
+                            }
+                        }
+                    }
+                };
+
+                for (Method m : holderClass.getDeclaredMethods()) {
+                    if (Modifier.isAbstract(m.getModifiers())) continue;
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length == 0) continue;
+                    boolean matches = false;
+                    for (Class<?> pt : pts) {
+                        String ptName = pt.getName();
+                        if (ptName.contains("itemdata")
+                                || ptName.contains("com.tencent.qqnt.chats.core.adapter.itemdata.b")) {
+                            matches = true;
+                            break;
+                        }
+                    }
+                    if (matches && sHookedMethodSet.add(m)) {
+                        XposedBridge.hookMethod(m, holderHook);
+                    }
+                }
+                AppLogger.i(TAG, "已成功挂载 RecentContactItemHolder 会话列表核心ViewHolder探针！");
+            }
+        } catch (Throwable t) {
+            AppLogger.d(TAG, "hook RecentContactItemHolder 安全跳过: " + t.getMessage());
         }
 
         // 挂载 ChatsListAdapter.onBindViewHolder
@@ -1457,6 +2542,14 @@ public class CustomAvatarFeature extends BaseFeature {
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     if (!isEnabledRuntime()) return;
                     Activity act = (Activity) param.thisObject;
+                    String actName = act.getClass().getName();
+                    // 门禁 4：前置页面类型白名单守卫，杜绝触碰文档在线预览、文件列表及其他二级 Activity
+                    boolean isTargetActivity = actName.contains("Profile") || actName.contains("Card")
+                            || actName.contains("QZone") || actName.contains("Qzone")
+                            || actName.contains("SplashActivity") || actName.contains("MainFragment");
+                    if (!isTargetActivity) {
+                        return;
+                    }
                     sCurrentResumedActivity = new WeakReference<>(act);
 
                     // 每次用户从外部切回 QQ，自动秒级感知磁盘配置变更（发生变更时才触发重绘）
@@ -1465,7 +2558,6 @@ public class CustomAvatarFeature extends BaseFeature {
                         refreshVisibleAvatarsOnForeground();
                     }
 
-                    String actName = act.getClass().getName();
                     if (!actName.contains("Profile") && !actName.contains("Card")
                             && !actName.contains("QZone") && !actName.contains("Qzone")) return;
 
@@ -1517,19 +2609,11 @@ public class CustomAvatarFeature extends BaseFeature {
     private static void findAndApplyAvatarLayoutOnly(ViewGroup root, String uin, Bitmap circleBm) {
         if (root == null) return;
         String cls = root.getClass().getName();
-        String idName = "";
-        try {
-            if (root.getId() != View.NO_ID && root.getResources() != null) {
-                idName = root.getResources().getResourceEntryName(root.getId()).toLowerCase();
-            }
-        } catch (Exception e) {
-            // 试探资源名
-        }
 
-        if (cls.contains("AvatarLayout") || idName.contains("dk3")
+        if (cls.contains("AvatarLayout")
                 || cls.contains("QzoneAvatar") || cls.contains("QZoneAvatar")
                 || cls.contains("FeedProAvatar") || cls.contains("AvatarView")
-                || (cls.contains("HeaderContainer") && (idName.contains("avatar") || idName.contains("face") || idName.contains("head")))) {
+                || cls.contains("HeaderContainer") || cls.contains("ProAvatar")) {
             applyOverlayToContainer(root, uin, circleBm);
             AppLogger.i(TAG, "【资料卡/空间DecorView精准定位AvatarLayout成功】UIN=" + uin);
             return;
@@ -1814,24 +2898,32 @@ public class CustomAvatarFeature extends BaseFeature {
                                 Object val = sRecentPeerUinField.get(param.thisObject);
                                 if (val instanceof Number) peerUin = ((Number) val).longValue();
                             }
-                        } catch (Throwable ignored) {}
+                        } catch (Exception e) {
+                            AppLogger.d(TAG, "读取 sRecentPeerUinField 安全跳过: " + e.getMessage());
+                        }
                         if (peerUin == 0L && sRecentGetPeerUinMethod != null) {
                             try {
                                 Object val = sRecentGetPeerUinMethod.invoke(param.thisObject);
                                 if (val instanceof Number) peerUin = ((Number) val).longValue();
-                            } catch (Throwable ignored) {}
+                            } catch (Exception e) {
+                                AppLogger.d(TAG, "调用 sRecentGetPeerUinMethod 安全跳过: " + e.getMessage());
+                            }
                         }
                         try {
                             if (sRecentPeerUidField != null) {
                                 Object val = sRecentPeerUidField.get(param.thisObject);
                                 if (val instanceof String) peerUid = (String) val;
                             }
-                        } catch (Throwable ignored) {}
+                        } catch (Exception e) {
+                            AppLogger.d(TAG, "读取 sRecentPeerUidField 安全跳过: " + e.getMessage());
+                        }
                         if (peerUid == null && sRecentGetPeerUidMethod != null) {
                             try {
                                 Object val = sRecentGetPeerUidMethod.invoke(param.thisObject);
                                 if (val instanceof String) peerUid = (String) val;
-                            } catch (Throwable ignored) {}
+                            } catch (Exception e) {
+                                AppLogger.d(TAG, "调用 sRecentGetPeerUidMethod 安全跳过: " + e.getMessage());
+                            }
                         }
 
                         if (peerUin > 0 && peerUid != null) {
@@ -1901,8 +2993,27 @@ public class CustomAvatarFeature extends BaseFeature {
 
     private static void applyAvatarToRowView(View row, String uin, Bitmap bm) {
         if (row == null || uin == null || bm == null) return;
+
+        // [P1-01 严格时序]：先清整棵子树历史残余，再为目标打标设图，杜绝自身抹杀
+        clearTagRecursively(row, ID_CUSTOM_AVATAR_TAG);
+        clearTagRecursively(row, com.emoji.reactor.util.QQConstants.ID_CUSTOM_AVATAR_TAG);
+
         row.setTag(ID_CUSTOM_AVATAR_TAG, Boolean.TRUE);
-        // 1. 优先定位现代专属头像容器（QQProAvatarView / VasAvatar / AvatarLayout / RecentAvatarViewWrapper / AsyncImageView / FeedProAvatar / QzoneAvatar）
+
+        // 1. 递归扫描 itemView 子节点，根据物理特征定位头像 ImageView ([P0-01])
+        ImageView targetIv = findAvatarImageView(row);
+        if (targetIv != null) {
+            targetIv.setTag(ID_CUSTOM_AVATAR_TAG, uin);
+            if (targetIv.getParent() instanceof ViewGroup) {
+                ((ViewGroup) targetIv.getParent()).setTag(ID_CUSTOM_AVATAR_TAG, uin);
+            }
+            targetIv.setImageBitmap(bm);
+            targetIv.postInvalidate();
+            AppLogger.i(TAG, "【列表Row绑定物理特征头像ImageView成功】UIN=" + uin);
+            return;
+        }
+
+        // 2. 现代专属头像容器匹配（QQProAvatarView / VasAvatar / AvatarLayout / RecentAvatar 等）
         for (View v : findAllViews(row)) {
             String clsName = v.getClass().getName();
             if (clsName.contains("QQProAvatarView") || clsName.contains("VasAvatar") || clsName.contains("AvatarLayout")
@@ -1917,30 +3028,13 @@ public class CustomAvatarFeature extends BaseFeature {
                     ((ImageView) v).setImageBitmap(bm);
                     AppLogger.i(TAG, "【列表专属头像ImageView覆盖成功】UIN=" + uin);
                     return;
+                } else {
+                    v.setTag(ID_CUSTOM_AVATAR_TAG, uin);
+                    ensureDispatchDrawHooked(v.getClass());
+                    v.postInvalidate();
+                    AppLogger.i(TAG, "【列表专属自绘头像View打标成功】UIN=" + uin);
+                    return;
                 }
-            }
-        }
-        // 2. 传统/自定义 ImageView 兜底定位
-        for (ImageView iv : findAllImageViews(row)) {
-            String rName = "";
-            try {
-                if (iv.getId() != View.NO_ID && iv.getResources() != null) {
-                    rName = iv.getResources().getResourceEntryName(iv.getId()).toLowerCase();
-                }
-            } catch (Exception e) {
-                // 试探资源名
-            }
-            int w = iv.getWidth();
-            boolean isSmallBadge = (w > 0 && w < 80) || rName.contains("badge") || rName.contains("vip")
-                    || rName.contains("level") || rName.contains("icon") || rName.contains("arrow");
-            boolean isAvatar = rName.contains("avatar") || rName.contains("head") || rName.contains("face")
-                    || iv.getClass().getName().contains("Avatar")
-                    || (w >= 80);
-            if (!isSmallBadge && isAvatar) {
-                iv.setTag(ID_CUSTOM_AVATAR_TAG, uin);
-                iv.setImageBitmap(bm);
-                AppLogger.i(TAG, "【列表Row绑定自定义头像成功】UIN=" + uin);
-                break;
             }
         }
     }
@@ -1952,6 +3046,9 @@ public class CustomAvatarFeature extends BaseFeature {
             return;
         }
         row.setTag(ID_CUSTOM_AVATAR_TAG, null);
+        clearTagRecursively(row, ID_CUSTOM_AVATAR_TAG);
+        clearTagRecursively(row, com.emoji.reactor.util.QQConstants.ID_CUSTOM_AVATAR_TAG);
+
         for (View v : findAllViews(row)) {
             String clsName = v.getClass().getName();
             if (clsName.contains("QQProAvatarView") || clsName.contains("VasAvatar") || clsName.contains("AvatarLayout")
@@ -1961,7 +3058,47 @@ public class CustomAvatarFeature extends BaseFeature {
                     applyOverlayToContainer((ViewGroup) v, null, null);
                 } else if (v instanceof ImageView) {
                     v.setTag(ID_CUSTOM_AVATAR_TAG, null);
+                    ((ImageView) v).setImageDrawable(null);
+                } else {
+                    v.setTag(ID_CUSTOM_AVATAR_TAG, null);
+                    v.postInvalidate();
                 }
+            } else if (v instanceof ImageView) {
+                // [P1-01 定向清空复用残留] 仅当目标 ImageView 带有历史受控 Tag 时才清空 Drawable，普通好友绝不抹白防闪烁
+                if (v.getTag(ID_CUSTOM_AVATAR_TAG) != null) {
+                    v.setTag(ID_CUSTOM_AVATAR_TAG, null);
+                    ((ImageView) v).setImageDrawable(null);
+                }
+            }
+        }
+    }
+
+    private void hookRecyclerView(ClassLoader cl) {
+        String[] rvClasses = {
+                "androidx.recyclerview.widget.RecyclerView",
+                "com.tencent.widget.RecyclerView"
+        };
+        for (String rvCls : rvClasses) {
+            try {
+                Class<?> clazz = XposedHelpers.findClassIfExists(rvCls, cl);
+                if (clazz == null) continue;
+                for (Method m : clazz.getDeclaredMethods()) {
+                    if ("setAdapter".equals(m.getName()) && m.getParameterTypes().length == 1) {
+                        if (sHookedMethodSet.add(m)) {
+                            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                                @Override
+                                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                                    if (param.args != null && param.args.length > 0 && param.args[0] != null) {
+                                        hookDynamicRecyclerViewAdapter(param.args[0].getClass());
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                AppLogger.i(TAG, "已成功挂载 RecyclerView.setAdapter: " + rvCls);
+            } catch (Throwable t) {
+                AppLogger.d(TAG, "hookRecyclerView 跳过: " + rvCls + ", " + t.getMessage());
             }
         }
     }
@@ -2005,6 +3142,9 @@ public class CustomAvatarFeature extends BaseFeature {
                                 } catch (Exception e) {
                                     // 试探itemView
                                 }
+                                if (row == null && holder instanceof androidx.recyclerview.widget.RecyclerView.ViewHolder) {
+                                    row = ((androidx.recyclerview.widget.RecyclerView.ViewHolder) holder).itemView;
+                                }
                                 if (row != null) {
                                     if (rawId != null) {
                                         String custom = RemoteConfigHelper.getCustomAvatarPath(rawId);
@@ -2018,7 +3158,10 @@ public class CustomAvatarFeature extends BaseFeature {
                                             clearAvatarFromRowView(row);
                                         }
                                     } else {
-                                        clearAvatarFromRowView(row);
+                                        // 若当前项无法直接提取 ID (例如缺少 getItem 方法的通用 RecyclerView)，仅在原先持有受控 Tag 时清理
+                                        if (row.getTag(ID_CUSTOM_AVATAR_TAG) != null) {
+                                            clearAvatarFromRowView(row);
+                                        }
                                     }
                                 }
                             }
@@ -2142,61 +3285,6 @@ public class CustomAvatarFeature extends BaseFeature {
             }
         }
 
-        // 终极武器：挂载各类 ListView / ExpandableListView 的 setAdapter，动态捕获任何界面的子适配器
-        Class<?>[] listClasses = {
-                android.widget.ListView.class,
-                XposedHelpers.findClassIfExists("com.tencent.widget.ListView", cl),
-                XposedHelpers.findClassIfExists("com.tencent.widget.AbsListView", cl),
-                XposedHelpers.findClassIfExists("com.tencent.widget.ExpandableListView", cl)
-        };
-        for (Class<?> lc : listClasses) {
-            if (lc == null) continue;
-            try {
-                for (Method m : lc.getDeclaredMethods()) {
-                    if ("setAdapter".equals(m.getName()) && m.getParameterTypes().length == 1) {
-                        XposedBridge.hookMethod(m, new XC_MethodHook() {
-                            @Override
-                            protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                                Object adapter = param.args[0];
-                                if (adapter != null) {
-                                    hookDynamicAdapterClass(adapter.getClass());
-                                }
-                            }
-                        });
-                    }
-                }
-            } catch (Exception e) {
-                AppLogger.d(TAG, "hook listClasses setAdapter 跳过: " + e.getMessage());
-            }
-        }
-
-        // 终极武器 2：挂载 RecyclerView 的 setAdapter，动态捕获任何界面（主页会话列表、空间动态流等）的适配器
-        Class<?>[] rvClasses = {
-                XposedHelpers.findClassIfExists("androidx.recyclerview.widget.RecyclerView", cl),
-                XposedHelpers.findClassIfExists("com.tencent.widget.RecyclerView", cl)
-        };
-        for (Class<?> rc : rvClasses) {
-            if (rc == null) continue;
-            try {
-                for (Method m : rc.getDeclaredMethods()) {
-                    if ("setAdapter".equals(m.getName()) && m.getParameterTypes().length == 1) {
-                        XposedBridge.hookMethod(m, new XC_MethodHook() {
-                            @Override
-                            protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                                Object adapter = param.args[0];
-                                if (adapter != null) {
-                                    hookDynamicRecyclerViewAdapter(adapter.getClass());
-                                }
-                            }
-                        });
-                    }
-                }
-                AppLogger.i(TAG, "已成功挂载 RecyclerView.setAdapter 通用适配器捕获探针: " + rc.getName());
-            } catch (Exception e) {
-                AppLogger.d(TAG, "hook rvClasses setAdapter 跳过: " + e.getMessage());
-            }
-        }
-
         // 挂载好友列表核心解码回调 ak.onDecodeTaskCompleted
         try {
             Class<?> akClass = XposedHelpers.findClassIfExists("com.tencent.mobileqq.adapter.ak", cl);
@@ -2315,7 +3403,9 @@ public class CustomAvatarFeature extends BaseFeature {
                             Object v = mGetView.invoke(param.thisObject);
                             if (v instanceof View) targetId = extractRawIdFromObject(v);
                         }
-                    } catch (Throwable ignored) {}
+                    } catch (Exception e) {
+                        AppLogger.d(TAG, "getTargetView 反射安全跳过: " + e.getMessage());
+                    }
                     if (targetId == null) {
                         try {
                             Field fView = XposedHelpers.findFieldIfExists(param.thisObject.getClass(), "targetView");
@@ -2323,7 +3413,9 @@ public class CustomAvatarFeature extends BaseFeature {
                                 Object v = fView.get(param.thisObject);
                                 if (v instanceof View) targetId = extractRawIdFromObject(v);
                             }
-                        } catch (Throwable ignored) {}
+                        } catch (Exception e) {
+                            AppLogger.d(TAG, "targetView 字段读取安全跳过: " + e.getMessage());
+                        }
                     }
                     if (targetId == null) {
                         try {
@@ -2332,7 +3424,9 @@ public class CustomAvatarFeature extends BaseFeature {
                                 Object m = fModel.get(param.thisObject);
                                 targetId = extractRawIdFromObject(m);
                             }
-                        } catch (Throwable ignored) {}
+                        } catch (Exception e) {
+                            AppLogger.d(TAG, "model 字段读取安全跳过: " + e.getMessage());
+                        }
                     }
                     if (targetId != null) {
                         String customPath = RemoteConfigHelper.getCustomAvatarPath(targetId);
@@ -2651,7 +3745,7 @@ public class CustomAvatarFeature extends BaseFeature {
                         }
                         XposedHelpers.setObjectField(obj, fName, newUrl);
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
             }
             String[] subFields = {"cellUserInfo", "user", "userInfo", "cellUser", "userKey", "commInfo"};
             for (String sf : subFields) {
@@ -2660,9 +3754,9 @@ public class CustomAvatarFeature extends BaseFeature {
                     if (sub != null && sub != obj) {
                         mutateAvatarUrlInFeedData(sub, rawId, newUrl, depth + 1);
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
     }
 
     private static void hookStUser(ClassLoader cl) {

@@ -147,7 +147,7 @@ public class CropAvatarActivity extends AppCompatActivity {
                     else if (orientation == android.media.ExifInterface.ORIENTATION_ROTATE_180) rotateDegree = 180;
                     else if (orientation == android.media.ExifInterface.ORIENTATION_ROTATE_270) rotateDegree = 270;
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) { AppLogger.logOnce(TAG, "probe", ignored); }
 
             if (rotateDegree != 0) {
                 Matrix m = new Matrix();
@@ -183,7 +183,7 @@ public class CropAvatarActivity extends AppCompatActivity {
                 croppedBitmap.recycle();
             }
             if (success) {
-                setResult(Activity.RESULT_OK);
+                setResult(Activity.RESULT_OK, new Intent());
                 finish();
             } else {
                 Toast.makeText(this, "保存裁剪头像失败", Toast.LENGTH_SHORT).show();

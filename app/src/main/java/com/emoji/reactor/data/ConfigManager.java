@@ -42,7 +42,10 @@ public class ConfigManager {
     public static final String KEY_ENABLED = "module_enabled";
     public static final String KEY_CUSTOM_ICON = "custom_menu_icon_base64";
     public static final String KEY_CUSTOM_AVATARS = "custom_avatars";
+    /** 发表情面板：用户自定义白名单表情 ID 列表 (JSONArray of int, 如 [14,76,178]) */
+    public static final String KEY_FACE_PANEL_IDS = "face_panel_ids";
     public static final String ACTION_CONFIG_CHANGED = "com.emoji.reactor.ACTION_CONFIG_CHANGED";
+    public static final String ACTION_TRIGGER_EMOJI_SYNC = "com.emoji.reactor.ACTION_TRIGGER_EMOJI_SYNC";
 
     private static final String JSON_KEY_ID = "id";
     private static final String JSON_KEY_NAME = "name";
@@ -188,6 +191,7 @@ public class ConfigManager {
             fullConfig.put("feature_anti_recall", sp.getBoolean("feature_anti_recall", true));
             fullConfig.put("feature_flash_pic", sp.getBoolean("feature_flash_pic", true));
             fullConfig.put("feature_batch_reaction", sp.getBoolean("feature_batch_reaction", true));
+            fullConfig.put("feature_online_doc_repair", sp.getBoolean("feature_online_doc_repair", true));
 
             for (java.util.Map.Entry<String, ?> entry : sp.getAll().entrySet()) {
                 if (entry.getValue() instanceof Boolean) {
@@ -197,6 +201,9 @@ public class ConfigManager {
 
             String groupsJson = sp.getString(KEY_GROUPS, "[]");
             fullConfig.put(KEY_GROUPS, new JSONArray(groupsJson));
+
+            // 发表情面板白名单 ID 列表 (四重穿透文件同步)
+            fullConfig.put(KEY_FACE_PANEL_IDS, new JSONArray(sp.getString(KEY_FACE_PANEL_IDS, "[]")));
 
             List<CustomAvatarItem> avatarList = loadCustomAvatars(context);
             JSONArray avatarsArr = new JSONArray();
@@ -365,17 +372,101 @@ public class ConfigManager {
         }
     }
 
+    /**
+     * 保存"发表情"面板白名单表情 ID 列表（多重持久化 + 全量穿透同步 + 热刷新广播）
+     * 保持用户选择顺序（LinkedHashSet 保序去重），上限 30 个防止浮窗溢出
+     */
+    public static boolean setFacePanelIds(Context context, java.util.List<Integer> faceIds) {
+        if (context == null || faceIds == null) return false;
+        try {
+            // 保序去重 + 上限收敛
+            java.util.LinkedHashSet<Integer> ordered = new java.util.LinkedHashSet<>();
+            for (Integer id : faceIds) {
+                if (id == null || id < 0) continue;
+                if (ordered.size() >= 30) break;
+                ordered.add(id);
+            }
+            JSONArray array = new JSONArray();
+            for (Integer id : ordered) {
+                array.put(id.intValue());
+            }
+            String jsonStr = array.toString();
+
+            // 1. 标准 SharedPreferences (非阻塞异步 apply)
+            SharedPreferences sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+            sp.edit().putString(KEY_FACE_PANEL_IDS, jsonStr).apply();
+
+            // 2. 写入 Device Protected Storage (如果系统支持)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                try {
+                    Context deContext = context.createDeviceProtectedStorageContext();
+                    if (deContext != null) {
+                        deContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                                .edit().putString(KEY_FACE_PANEL_IDS, jsonStr).apply();
+                    }
+                } catch (Exception e) {
+                    AppLogger.d(TAG, "deContext setFacePanelIds 安全跳过: " + e.getMessage());
+                }
+            }
+
+            // 3. 设置私有目录可读
+            try {
+                File dataDir = context.getDataDir();
+                File spDir = new File(dataDir, "shared_prefs");
+                File spFile = new File(spDir, PREF_NAME + ".xml");
+                dataDir.setReadable(true, false);
+                dataDir.setExecutable(true, false);
+                spDir.setReadable(true, false);
+                spDir.setExecutable(true, false);
+                spFile.setReadable(true, false);
+            } catch (Exception e) {
+                AppLogger.d(TAG, "setFacePanelIds 设置SP权限安全跳过: " + e.getMessage());
+            }
+
+            // 4. 全量穿透同步 + 热刷新广播
+            syncFullConfigToFile(context);
+            notifyConfigChanged(context);
+            return true;
+        } catch (Throwable t) {
+            AppLogger.e(TAG, "setFacePanelIds 发生异常", t);
+            return false;
+        }
+    }
+
+    /**
+     * 加载"发表情"面板白名单表情 ID 列表（模块 App 进程内使用，保持选择顺序）
+     */
+    public static java.util.List<Integer> loadFacePanelIds(Context context) {
+        java.util.List<Integer> list = new java.util.ArrayList<>();
+        if (context == null) return list;
+        try {
+            SharedPreferences sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+            String jsonStr = sp.getString(KEY_FACE_PANEL_IDS, null);
+            if (jsonStr != null && !jsonStr.trim().isEmpty()) {
+                JSONArray array = new JSONArray(jsonStr);
+                for (int i = 0; i < array.length(); i++) {
+                    int id = array.optInt(i, -1);
+                    if (id >= 0) list.add(id);
+                }
+            }
+        } catch (Throwable t) {
+            AppLogger.d(TAG, "loadFacePanelIds 安全跳过: " + t.getMessage());
+        }
+        return list;
+    }
+
     private static void notifyConfigChanged(Context context) {
         try {
+            // [P0-1 安全修复] 广播降级为纯变更信号，绝不携带任何头像/配置数据载荷。
+            // 原实现把 lightArr(含 uin/imagePath) 塞进 Intent Extra，因模块 App 与 QQ 进程 UID 不同，
+            // 广播接收器只能以 RECEIVER_EXPORTED 注册，导致任意三方 App 可伪造定向广播：
+            //   - 任意路径写文件 (uin 路径穿越) / 任意删除 (孤儿清理误删) / 任意读展示 (imagePath 指向 QQ 任意文件)
+            // 数据一律由 QQ 进程收到信号后经已具 UID 鉴权的 ConfigContentProvider 重新拉取。
             Intent intent = new Intent(ACTION_CONFIG_CHANGED);
             intent.setPackage("com.tencent.mobileqq");
             intent.addFlags(Intent.FLAG_RECEIVER_FOREGROUND | Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
-            if (context != null) {
-                SharedPreferences sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
-                String avatarsJson = sp.getString(KEY_CUSTOM_AVATARS, "[]");
-                intent.putExtra(KEY_CUSTOM_AVATARS, avatarsJson);
-                context.sendBroadcast(intent);
-            }
+            intent.putExtra("timestamp", System.currentTimeMillis());
+            context.sendBroadcast(intent);
         } catch (Exception e) {
             AppLogger.d(TAG, "notifyConfigChanged 安全跳过: " + e.getMessage());
         }
@@ -582,6 +673,78 @@ public class ConfigManager {
         if (customFile.exists() && customFile.length() > 0) return true;
         File safeMediaFile = StoragePaths.getSafeMediaCustomMenuIconFile();
         return safeMediaFile.exists() && safeMediaFile.length() > 0;
+    }
+
+    // ==================== 发表情悬浮球图标 (SendFaceFeature) ====================
+
+    /**
+     * 确保默认悬浮球图标 (模块 App 图标) 已导出到 QQ 媒体目录。
+     * QQ 进程内无法引用模块 R 资源 (Xposed 资源隔离), 统一走文件镜像。
+     */
+    public static void ensureDefaultBallIconExported(Context context) {
+        if (context == null) return;
+        try {
+            File defaultFile = StoragePaths.getQqMediaBallDefaultIconFile();
+            if (defaultFile.exists() && defaultFile.length() > 0) return;
+
+            Drawable d = ContextCompat.getDrawable(context, R.mipmap.ic_launcher);
+            if (d != null) {
+                Bitmap bm = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(bm);
+                d.setBounds(0, 0, 128, 128);
+                d.draw(canvas);
+                saveBitmapToFile(bm, defaultFile);
+            }
+        } catch (Throwable t) {
+            AppLogger.e(TAG, "导出默认悬浮球图标异常", t);
+        }
+    }
+
+    /**
+     * 保存用户自定义悬浮球图片 (缩放 96x96, 写模块共享目录 + QQ 媒体目录镜像)
+     */
+    public static boolean saveBallIcon(Context context, Uri imageUri) {
+        if (context == null || imageUri == null) return false;
+        try {
+            InputStream is = context.getContentResolver().openInputStream(imageUri);
+            if (is == null) return false;
+            Bitmap original = BitmapFactory.decodeStream(is);
+            is.close();
+            if (original == null) return false;
+
+            Bitmap scaled = Bitmap.createScaledBitmap(original, 96, 96, true);
+            saveBitmapToFile(scaled, StoragePaths.getBallIconFile());
+            saveBitmapToFile(scaled, StoragePaths.getQqMediaBallIconFile());
+            notifyConfigChanged(context);
+            return true;
+        } catch (Throwable t) {
+            AppLogger.e(TAG, "保存自定义悬浮球图片异常", t);
+            return false;
+        }
+    }
+
+    /**
+     * 恢复默认悬浮球图片 (删除自定义镜像, 默认图在 ensureDefaultBallIconExported 保证存在)
+     */
+    public static boolean resetBallIcon(Context context) {
+        if (context == null) return false;
+        try {
+            File custom = StoragePaths.getBallIconFile();
+            if (custom.exists()) custom.delete();
+            File qqMedia = StoragePaths.getQqMediaBallIconFile();
+            if (qqMedia.exists()) qqMedia.delete();
+            ensureDefaultBallIconExported(context);
+            notifyConfigChanged(context);
+            return true;
+        } catch (Throwable t) {
+            AppLogger.e(TAG, "恢复默认悬浮球图片异常", t);
+            return false;
+        }
+    }
+
+    public static boolean hasCustomBallIcon() {
+        File f = StoragePaths.getQqMediaBallIconFile();
+        return f.exists() && f.length() > 0;
     }
 
     public static Bitmap getCurrentMenuIconBitmap(Context context) {

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- FacePanelHook 悬浮球: 当前会话信息 (SessionInfo) 存储 tag -->
+    <item name="tag_face_session" type="id" />
+</resources>

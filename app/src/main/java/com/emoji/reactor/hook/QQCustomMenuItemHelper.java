@@ -6,20 +6,13 @@ import android.widget.ImageView;
 
 import com.emoji.reactor.util.AppLogger;
 import com.emoji.reactor.util.BitmapCacheManager;
+import com.emoji.reactor.util.QQConstants;
 import com.emoji.reactor.util.StoragePaths;
-
-import net.bytebuddy.ByteBuddy;
-import net.bytebuddy.android.AndroidClassLoadingStrategy;
-import net.bytebuddy.dynamic.DynamicType;
-import net.bytebuddy.implementation.FixedValue;
-import net.bytebuddy.implementation.MethodCall;
-import net.bytebuddy.matcher.ElementMatchers;
 
 import java.io.File;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 
 /**
  * QQ NT 消息菜单项动态构建器（系统级 Runnable 隔离版）
@@ -28,31 +21,40 @@ import java.lang.reflect.Modifier;
 public class QQCustomMenuItemHelper {
 
     private static final String TAG = "QQEmojiReactor_Item";
-    public static final String ITEM_TEXT = "贴表情";
-    public static final int ITEM_ID = 0x7E110001;
-
-    private static volatile Class<?> dynamicMenuItemClass;
-    private static volatile Field actionField;
+    public static final String ITEM_TEXT = QQConstants.MENU_ITEM_TEXT;
+    public static final int ITEM_ID = QQConstants.MENU_ITEM_ID;
+    public static final int TAG_KEY_CUSTOM_ICON = QQConstants.TAG_KEY_CUSTOM_ICON;
 
     public static boolean isOurMenuItem(Object itemObj) {
         if (itemObj == null) return false;
+        if (itemObj instanceof android.view.View) {
+            android.view.View view = (android.view.View) itemObj;
+            if (Boolean.TRUE.equals(view.getTag(TAG_KEY_CUSTOM_ICON))) {
+                return true;
+            }
+            itemObj = view.getTag();
+            if (itemObj == null) return false;
+        }
         String cls = itemObj.getClass().getName();
         if (cls.contains("EmojiReactor") || cls.contains("Generated")) return true;
         try {
             Method m = itemObj.getClass().getMethod("f");
             Object title = m.invoke(itemObj);
-            if (title != null && title.toString().contains("贴表情")) return true;
+            if (title != null && title.toString().contains(ITEM_TEXT)) return true;
         } catch (Exception e) {
             AppLogger.d("QQCustomMenuItemHelper", "isOurMenuItem 反射安全跳过: " + e.getMessage());
         }
-        return itemObj.toString().contains("贴表情");
+        return itemObj.toString().contains(ITEM_TEXT);
     }
 
     /**
-     * 将用户自定义或 App 默认粉萌图标注入到菜单项的 ImageView 中
+     * 将用户自定义或 App 默认粉萌图标注入到菜单项的 ImageView 中并打上标记 Tag
      */
     public static void applyCustomIconToView(ImageView iv) {
         if (iv == null) return;
+        if (Boolean.TRUE.equals(iv.getTag(TAG_KEY_CUSTOM_ICON))) {
+            return;
+        }
         try {
             Context ctx = iv.getContext();
             Bitmap customBm = null;
@@ -81,6 +83,7 @@ public class QQCustomMenuItemHelper {
             if (customBm != null && !customBm.isRecycled()) {
                 iv.setImageBitmap(customBm);
                 iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                iv.setTag(TAG_KEY_CUSTOM_ICON, Boolean.TRUE);
                 AppLogger.i(TAG, "已成功应用用户相册自定义菜单图标！");
                 return;
             }
@@ -91,6 +94,7 @@ public class QQCustomMenuItemHelper {
                 if (appIcon != null) {
                     iv.setImageDrawable(appIcon);
                     iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    iv.setTag(TAG_KEY_CUSTOM_ICON, Boolean.TRUE);
                     AppLogger.i(TAG, "已成功应用官方 App 默认粉萌菜单图标！");
                     return;
                 }
@@ -116,12 +120,13 @@ public class QQCustomMenuItemHelper {
         }
 
         try {
-            ensureClassGenerated(context, baseMenuItemCls);
-            if (dynamicMenuItemClass == null) {
+            Class<?> dynamicCls = ByteBuddyClassGenerator.ensureClassGenerated(context, baseMenuItemCls);
+            if (dynamicCls == null) {
                 return null;
             }
 
-            for (Constructor<?> c : dynamicMenuItemClass.getDeclaredConstructors()) {
+            Field actionField = ByteBuddyClassGenerator.getActionField();
+            for (Constructor<?> c : dynamicCls.getDeclaredConstructors()) {
                 Class<?>[] pts = c.getParameterTypes();
                 Object[] args = new Object[pts.length];
                 for (int i = 0; i < pts.length; i++) {
@@ -158,60 +163,5 @@ public class QQCustomMenuItemHelper {
         }
 
         return null;
-    }
-
-    private static synchronized void ensureClassGenerated(Context context, Class<?> baseMenuItemCls) {
-        if (dynamicMenuItemClass != null) return;
-        try {
-            File dir = context.getDir("generated_emoji", Context.MODE_PRIVATE);
-            Method runMethod = Runnable.class.getMethod("run");
-
-            DynamicType.Builder<?> builder = new ByteBuddy()
-                    .subclass(baseMenuItemCls)
-                    .name("com.tencent.qqnt.aio.menu.ui.GeneratedEmojiReactorMenuItem")
-                    // 定义系统级字段 public Runnable action，所有 ClassLoader 100% 互相可见
-                    .defineField("action", Runnable.class, Modifier.PUBLIC);
-
-            // 1. 拦截标题、Tag 与图标 Resource ID
-            for (Method m : baseMenuItemCls.getDeclaredMethods()) {
-                if (m.getReturnType() == String.class && m.getParameterTypes().length == 0) {
-                    if ("e".equals(m.getName())) {
-                        builder = builder.method(ElementMatchers.is(m)).intercept(FixedValue.value("EmojiReactorMenuItem"));
-                    } else {
-                        builder = builder.method(ElementMatchers.is(m)).intercept(FixedValue.value(ITEM_TEXT));
-                    }
-                } else if (m.getReturnType() == int.class && m.getParameterTypes().length == 0) {
-                    if ("b".equals(m.getName())) {
-                        // b() 返回图标 Drawable Resource ID，必须是 QQ 宿主内真实合法的图标 ID (0x7f081edd)，杜绝 NotFoundException
-                        builder = builder.method(ElementMatchers.is(m)).intercept(FixedValue.value(0x7f081edd));
-                    } else {
-                        builder = builder.method(ElementMatchers.is(m)).intercept(FixedValue.value(ITEM_ID));
-                    }
-                }
-            }
-
-            // 2. 拦截具体点击处理方法：在实例自身上调用 this.action.run()，完全不引用任何外部第三方模块类
-            for (Method m : baseMenuItemCls.getDeclaredMethods()) {
-                if (m.getReturnType() == void.class && m.getParameterTypes().length == 0) {
-                    String name = m.getName().toLowerCase();
-                    if (Modifier.isAbstract(m.getModifiers()) || name.contains("click") || name.contains("perform") || name.equals("h")) {
-                        builder = builder.method(ElementMatchers.is(m))
-                                .intercept(MethodCall.invoke(runMethod).onField("action"));
-                    }
-                }
-            }
-
-            dynamicMenuItemClass = builder.make()
-                    .load(baseMenuItemCls.getClassLoader(), new AndroidClassLoadingStrategy.Wrapping(dir))
-                    .getLoaded();
-
-            actionField = dynamicMenuItemClass.getField("action");
-            actionField.setAccessible(true);
-
-            AppLogger.i(TAG, "动态菜单项类已成功安全加载（纯系统级接口对接）: " + dynamicMenuItemClass.getName());
-
-        } catch (Throwable t) {
-            AppLogger.e(TAG, "动态生成菜单类异常", t);
-        }
     }
 }

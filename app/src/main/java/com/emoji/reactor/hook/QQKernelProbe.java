@@ -249,13 +249,21 @@ public class QQKernelProbe {
     }
 
     private static boolean hasSetMsgEmojiLikes(Class<?> c) {
-        for (Method m : c.getDeclaredMethods()) {
-            if (m.getName().contains("setMsgEmojiLike")) return true;
-        }
-        return false;
+        if (c == null) return false;
+        return findSetMsgEmojiLikesMethod(c) != null;
     }
 
-    private static Object createContact(ClassLoader cl, int chatType, String peerUid, String guildId) {
+    /**
+     * 公开的 KernelService 获取入口（供消息发送等模块复用多通道主动抓取能力）
+     */
+    public static Object getOrFindKernelServicePublic(ClassLoader cl) {
+        return getOrFindKernelService(cl != null ? cl : hostClassLoader);
+    }
+
+    /**
+     * 构造 QQ NT Contact 对象（双包名穿透兼容，公开供发送消息等模块复用）
+     */
+    public static Object createContact(ClassLoader cl, int chatType, String peerUid, String guildId) {
         String[] contactClassNames = {
                 "com.tencent.qqnt.kernelpublic.nativeinterface.Contact",
                 "com.tencent.qqnt.kernel.nativeinterface.Contact"
@@ -286,9 +294,47 @@ public class QQKernelProbe {
         return null;
     }
 
+    /**
+     * 严格对齐 setMsgEmojiLikes 6 参数指纹匹配：
+     * 依次匹配: Contact, long, String, long, boolean, Callback
+     */
     private static Method findSetMsgEmojiLikesMethod(Class<?> clazz) {
-        for (Method m : clazz.getDeclaredMethods()) {
-            if (m.getName().equals("setMsgEmojiLikes") || m.getName().equals("setMsgEmojiLike")) {
+        if (clazz == null) return null;
+        Class<?> cur = clazz;
+        while (cur != null && cur != Object.class) {
+            Method candidate = matchSetMsgEmojiLikesInMethods(cur.getDeclaredMethods());
+            if (candidate != null) return candidate;
+            for (Class<?> iface : cur.getInterfaces()) {
+                Method ifaceMethod = matchSetMsgEmojiLikesInMethods(iface.getDeclaredMethods());
+                if (ifaceMethod != null) return ifaceMethod;
+            }
+            cur = cur.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Method matchSetMsgEmojiLikesInMethods(Method[] methods) {
+        if (methods == null) return null;
+        for (Method m : methods) {
+            String name = m.getName();
+            if (!"setMsgEmojiLikes".equals(name) && !"setMsgEmojiLike".equals(name)) {
+                continue;
+            }
+            Class<?>[] pts = m.getParameterTypes();
+            if (pts.length != 6) {
+                continue;
+            }
+            // 依次匹配 6 参数指纹: Contact, long, String, long, boolean, Callback
+            boolean matchParam0 = pts[0].getName().contains("Contact") || !pts[0].isPrimitive();
+            boolean matchParam1 = (pts[1] == long.class || pts[1] == Long.class);
+            boolean matchParam2 = (pts[2] == String.class);
+            boolean matchParam3 = (pts[3] == long.class || pts[3] == Long.class);
+            boolean matchParam4 = (pts[4] == boolean.class || pts[4] == Boolean.class);
+            boolean matchParam5 = pts[5].isInterface() || pts[5].getName().contains("Callback") || pts[5] == Object.class;
+
+            if (matchParam0 && matchParam1 && matchParam2 && matchParam3 && matchParam4 && matchParam5) {
+                m.setAccessible(true);
+                AppLogger.i(TAG, "已严格对齐 6 参数指纹 setMsgEmojiLikes 方法: " + m);
                 return m;
             }
         }
@@ -329,6 +375,10 @@ public class QQKernelProbe {
     }
 
     private static Object[] buildArgs(Class<?>[] paramTypes, Object contact, long msgSeq, String emojiIdStr, long emojiType, boolean isSet, Object callback) {
+        if (paramTypes == null) return new Object[0];
+        if (paramTypes.length == 6) {
+            return new Object[]{contact, msgSeq, emojiIdStr, emojiType, isSet, callback};
+        }
         Object[] args = new Object[paramTypes.length];
         int longParamCount = 0;
         for (int i = 0; i < paramTypes.length; i++) {

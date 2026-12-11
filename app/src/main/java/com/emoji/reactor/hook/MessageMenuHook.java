@@ -7,6 +7,7 @@ import android.view.View;
 import com.emoji.reactor.engine.ReactionExecutor;
 import com.emoji.reactor.model.EmojiGroup;
 import com.emoji.reactor.util.AppLogger;
+import com.emoji.reactor.util.QQConstants;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -28,7 +29,7 @@ import de.robv.android.xposed.XposedHelpers;
 public class MessageMenuHook {
 
     private static final String TAG = "QQEmojiReactor_Menu";
-    public static final int CHAT_TYPE_GROUP = 2; // QQ NT 官方群聊类型常量
+    public static final int CHAT_TYPE_GROUP = QQConstants.CHAT_TYPE_GROUP; // QQ NT 官方群聊类型常量
 
     private static volatile Class<?> baseMenuItemClass;
     private static volatile Method getMsgMethod;
@@ -81,6 +82,7 @@ public class MessageMenuHook {
                         Object resultView = param.getResult();
                         if (resultView instanceof View) {
                             AppLogger.i(TAG, "菜单单项构建 l() 拦截命中: " + itemObj);
+                            ((View) resultView).setTag(QQConstants.TAG_KEY_CUSTOM_ICON, Boolean.TRUE);
                             fixImageViewInView((View) resultView);
                         }
                     }
@@ -242,6 +244,7 @@ public class MessageMenuHook {
 
             // 实时嗅探长按消息中的所有表情元素（即看即得、零遗漏捕获新表情）
             QQDynamicEmojiDumper.sniffMsgRecordElements(targetMsg);
+            QQDynamicEmojiDumper.syncOfficialEmojisFromHost(null);
 
             // 2. 严格安全过滤：仅在群聊（chatType == 2）中展示贴表情，私聊及其他场景绝不注入
             int chatType = extractChatType(targetMsg);
@@ -259,15 +262,17 @@ public class MessageMenuHook {
 
             // 防重检查
             for (Object item : list) {
-                if (item != null && item.toString().contains("贴表情")) return;
+                if (item != null && item.toString().contains(QQConstants.MENU_ITEM_TEXT)) return;
             }
 
             if (baseMenuItemClass != null) {
+                final Context actContext = targetContext;
+                final Object msgObj = targetMsg;
                 Object myItem = QQCustomMenuItemHelper.createMenuItem(
                         targetContext,
                         aioMsgItem,
                         baseMenuItemClass,
-                        () -> showGroupSelectDialog(targetContext, targetMsg)
+                        () -> showGroupSelectDialog(actContext, msgObj)
                 );
 
                 if (myItem != null) {

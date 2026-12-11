@@ -11,6 +11,7 @@ import android.widget.TextView;
 import com.emoji.reactor.feature.impl.AntiRecallFeature;
 import com.emoji.reactor.feature.impl.FlashPicFeature;
 import com.emoji.reactor.hook.RemoteConfigHelper;
+import com.emoji.reactor.hook.UidUinHelper;
 import com.emoji.reactor.util.AppLogger;
 
 import java.lang.reflect.Constructor;
@@ -35,30 +36,130 @@ public class BubbleBadgeHelper {
     public static final int ID_RECALL_BADGE = 0x7E110031;
     public static final int ID_FLASH_BADGE = 0x7E110032;
     public static final int ID_RECALL_BORDER = 0x7E110033;
+    public static final int TAG_KEY_BIND_TOKEN = 0x7E110034;
+    public static final int TAG_KEY_BUBBLE_CHILD = 0x7E110035;
+    public static final int TAG_KEY_APPLIED_BUBBLE_ID = com.emoji.reactor.util.QQConstants.TAG_KEY_APPLIED_BUBBLE_ID;
 
-    // ConstraintSet 核心常量
-    private static final int CS_TOP = 3;
-    private static final int CS_BOTTOM = 4;
-    private static final int CS_START = 6;
-    private static final int CS_END = 7;
-
-    // 弱引用视图池：记录当前屏幕上活跃绑定的根视图与对应的 msgSeq
-    private static final Map<ViewGroup, Long> activeBubbleViews =
-            Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<ViewGroup, LayoutInfo> activeLayoutInfos =
+    // 弱引用视图池：记录当前屏幕上活跃绑定的根视图与对应的消息上下文令牌
+    private static final Map<ViewGroup, BubbleBindingInfo> activeBubbleViews =
             Collections.synchronizedMap(new WeakHashMap<>());
 
     // 真实内容宿主映射表：通过 WeakReference 解除强引用闭环，彻底杜绝 View 树内存泄漏
     private static final Map<ViewGroup, java.lang.ref.WeakReference<View>> rootToBubbleChild =
             Collections.synchronizedMap(new WeakHashMap<>());
 
-    private static class LayoutInfo {
+    // 缓存 ConstraintLayout$LayoutParams 反射构造器与关键字段，彻底避免滑动路径重复反射与 ConstraintSet 昂贵开销
+    private static volatile boolean sLpInitialized = false;
+    private static Class<?> sLpClass;
+    private static Constructor<?> sLpCtor;
+    private static Field sFieldTopToTop;
+    private static Field sFieldEndToEnd;
+    private static Field sFieldBottomToBottom;
+    private static Field sFieldStartToStart;
+    private static Field sFieldEndToStart;
+    private static Field sFieldTopMargin;
+    private static Field sFieldRightMargin;
+
+    // 静态多层安全反射字段缓存，消除高频滑动路径中的重复 JNI 查表与父类继承盲区
+    private static final Map<String, Field> FIELD_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Field NO_SUCH_FIELD;
+    static {
+        Field f = null;
+        try {
+            f = BubbleBadgeHelper.class.getDeclaredField("TAG");
+        } catch (Exception e) {
+            AppLogger.d(TAG, "初始化 NO_SUCH_FIELD 失败: " + e.getMessage());
+        }
+        NO_SUCH_FIELD = f;
+    }
+
+    /**
+     * 向上递归遍历类继承体系直至 Object.class，安全解析并缓存 Field
+     */
+    public static Field findFieldInHierarchy(Class<?> clazz, String fieldName) {
+        if (clazz == null || fieldName == null || fieldName.isEmpty()) return null;
+        String cacheKey = clazz.getName() + "#" + fieldName;
+        Field cached = FIELD_CACHE.get(cacheKey);
+        if (cached != null) {
+            return (cached == NO_SUCH_FIELD) ? null : cached;
+        }
+        Class<?> curr = clazz;
+        while (curr != null && curr != Object.class) {
+            try {
+                Field f = curr.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                FIELD_CACHE.put(cacheKey, f);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+                // 当前层级无此字段，继续向上查找父类
+            } catch (Exception e) {
+                AppLogger.d(TAG, "findFieldInHierarchy 反射获取字段异常: " + e.getMessage());
+                break;
+            }
+            curr = curr.getSuperclass();
+        }
+        if (NO_SUCH_FIELD != null) {
+            FIELD_CACHE.put(cacheKey, NO_SUCH_FIELD);
+        }
+        return null;
+    }
+
+    private static class BubbleBindingInfo {
+        final int chatType;
+        final String peerUid;
+        final String peerUin;
+        final long msgSeq;
         final boolean isGroup;
         final boolean isSelf;
 
-        LayoutInfo(boolean isGroup, boolean isSelf) {
+        BubbleBindingInfo(int chatType, String peerUid, String peerUin, long msgSeq, boolean isGroup, boolean isSelf) {
+            this.chatType = chatType;
+            this.peerUid = peerUid != null ? peerUid : "";
+            this.peerUin = peerUin != null ? peerUin : "";
+            this.msgSeq = msgSeq;
             this.isGroup = isGroup;
             this.isSelf = isSelf;
+        }
+
+        boolean matches(int matchChatType, String matchPeerUid, long matchSeq) {
+            if (this.msgSeq != matchSeq) return false;
+            if (matchChatType != 0 && this.chatType != 0 && this.chatType != matchChatType) {
+                return false;
+            }
+            if (matchPeerUid != null && !matchPeerUid.isEmpty()) {
+                boolean matchUid = !this.peerUid.isEmpty() && this.peerUid.equals(matchPeerUid);
+                boolean matchUin = !this.peerUin.isEmpty() && this.peerUin.equals(matchPeerUid);
+                if (!this.peerUid.isEmpty() || !this.peerUin.isEmpty()) {
+                    if (!matchUid && !matchUin) {
+                        return false;
+                    }
+                }
+            } else if (!this.peerUid.isEmpty() || !this.peerUin.isEmpty()) {
+                return false;
+            }
+            return true;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof BubbleBindingInfo)) return false;
+            BubbleBindingInfo other = (BubbleBindingInfo) o;
+            return chatType == other.chatType &&
+                    msgSeq == other.msgSeq &&
+                    isGroup == other.isGroup &&
+                    isSelf == other.isSelf &&
+                    peerUid.equals(other.peerUid) &&
+                    peerUin.equals(other.peerUin);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = chatType;
+            result = 31 * result + peerUid.hashCode();
+            result = 31 * result + peerUin.hashCode();
+            result = 31 * result + (int) (msgSeq ^ (msgSeq >>> 32));
+            return result;
         }
     }
 
@@ -72,8 +173,16 @@ public class BubbleBadgeHelper {
         if (border != null) border.setVisibility(View.GONE);
         View oldContainer = rootView.findViewById(ID_BADGE_CONTAINER);
         if (oldContainer != null) oldContainer.setVisibility(View.GONE);
-        java.lang.ref.WeakReference<View> ref = rootToBubbleChild.get(rootView);
-        View bubbleChild = ref != null ? ref.get() : null;
+
+        View bubbleChild = null;
+        Object tagVal = rootView.getTag(TAG_KEY_BUBBLE_CHILD);
+        if (tagVal instanceof View) {
+            bubbleChild = (View) tagVal;
+        }
+        if (bubbleChild == null) {
+            java.lang.ref.WeakReference<View> ref = rootToBubbleChild.get(rootView);
+            bubbleChild = ref != null ? ref.get() : null;
+        }
         if (bubbleChild != null) {
             removeRedBorder(bubbleChild);
         } else {
@@ -113,6 +222,7 @@ public class BubbleBadgeHelper {
         if (rootView == null || msgRecord == null) return;
         if (bubbleChild != null) {
             rootToBubbleChild.put(rootView, new java.lang.ref.WeakReference<>(bubbleChild));
+            rootView.setTag(TAG_KEY_BUBBLE_CHILD, bubbleChild);
         }
         onBindMessageView(rootView, msgRecord);
     }
@@ -136,40 +246,106 @@ public class BubbleBadgeHelper {
 
             long msgSeq = 0L;
             try {
-                Field fSeq = msgRecord.getClass().getDeclaredField("msgSeq");
-                fSeq.setAccessible(true);
-                msgSeq = fSeq.getLong(msgRecord);
+                Field fSeq = findFieldInHierarchy(msgRecord.getClass(), "msgSeq");
+                if (fSeq != null) {
+                    msgSeq = fSeq.getLong(msgRecord);
+                }
             } catch (Exception e) {
                 AppLogger.d(TAG, "反射读取msgSeq安全跳过: " + e.getMessage());
             }
 
-            if (msgSeq <= 0) return;
+            if (msgSeq <= 0) {
+                hideBadges(rootView);
+                rootView.setTag(TAG_KEY_BIND_TOKEN, null);
+                activeBubbleViews.remove(rootView);
+                return;
+            }
 
             // 1. 提取会话与消息方向属性
+            int chatType = 0;
             boolean isGroup = false;
             boolean isSelf = false;
+            String peerUid = "";
+            String peerUin = "";
+            int sendStatus = 2; // 默认已成功
+
             try {
-                Field fChatType = msgRecord.getClass().getDeclaredField("chatType");
-                fChatType.setAccessible(true);
-                isGroup = (fChatType.getInt(msgRecord) == 2);
+                Field fChatType = findFieldInHierarchy(msgRecord.getClass(), "chatType");
+                if (fChatType != null) {
+                    chatType = fChatType.getInt(msgRecord);
+                    isGroup = (chatType == 2);
+                }
             } catch (Exception e) {
                 AppLogger.d(TAG, "反射读取chatType安全跳过: " + e.getMessage());
             }
 
             try {
-                Field fSendType = msgRecord.getClass().getDeclaredField("sendType");
-                fSendType.setAccessible(true);
-                isSelf = (fSendType.getInt(msgRecord) == 1);
+                Field fPeer = findFieldInHierarchy(msgRecord.getClass(), "peerUid");
+                if (fPeer != null) {
+                    Object val = fPeer.get(msgRecord);
+                    if (val != null) peerUid = val.toString().trim();
+                }
+            } catch (Exception e) {
+                AppLogger.d(TAG, "反射读取peerUid安全跳过: " + e.getMessage());
+            }
+
+            try {
+                Field fPeerUin = findFieldInHierarchy(msgRecord.getClass(), "peerUin");
+                if (fPeerUin != null) {
+                    Object val = fPeerUin.get(msgRecord);
+                    if (val != null) {
+                        if (val instanceof Number) {
+                            long uinVal = ((Number) val).longValue();
+                            if (uinVal > 0) peerUin = String.valueOf(uinVal);
+                        } else {
+                            String s = val.toString().trim();
+                            if (!s.isEmpty() && !"0".equals(s)) peerUin = s;
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                AppLogger.d(TAG, "反射读取peerUin安全跳过: " + e.getMessage());
+            }
+
+            // 若 peerUin 未直接解析到，由 UidUinHelper.getUinFromUid 辅助兜底；双向学习绑定
+            if (peerUin.isEmpty() && !peerUid.isEmpty()) {
+                String mapped = UidUinHelper.getUinFromUid(peerUid);
+                if (mapped != null && !mapped.isEmpty()) {
+                    peerUin = mapped;
+                }
+            } else if (!peerUin.isEmpty() && !peerUid.isEmpty()) {
+                UidUinHelper.bindUinAndUid(peerUin, peerUid);
+            }
+
+            try {
+                Field fStatus = findFieldInHierarchy(msgRecord.getClass(), "sendStatus");
+                if (fStatus != null) {
+                    sendStatus = fStatus.getInt(msgRecord);
+                }
+            } catch (Exception e) {
+                AppLogger.d(TAG, "反射读取sendStatus安全跳过: " + e.getMessage());
+            }
+
+            try {
+                Field fSendType = findFieldInHierarchy(msgRecord.getClass(), "sendType");
+                if (fSendType != null) {
+                    isSelf = (fSendType.getInt(msgRecord) == 1);
+                }
             } catch (Exception e) {
                 AppLogger.d(TAG, "反射读取sendType安全跳过: " + e.getMessage());
             }
 
-            // 2. 检查本地撤回时间戳 (MsgRecord.recallTime > 0)
+            // 2. 挂载本轮 View 绑定的版本令牌与三元组，阻断后续异步 post 竞态
+            BubbleBindingInfo bindingInfo = new BubbleBindingInfo(chatType, peerUid, peerUin, msgSeq, isGroup, isSelf);
+            rootView.setTag(TAG_KEY_BIND_TOKEN, bindingInfo);
+
+            // 3. 检查本地撤回时间戳 (MsgRecord.recallTime > 0)
             long recallTime = 0L;
             try {
-                Field fRecall = msgRecord.getClass().getDeclaredField("recallTime");
-                fRecall.setAccessible(true);
-                recallTime = fRecall.getLong(msgRecord);
+                Field fRecall = findFieldInHierarchy(msgRecord.getClass(), "recallTime");
+                if (fRecall != null) {
+                    recallTime = fRecall.getLong(msgRecord);
+                }
             } catch (Exception e) {
                 try {
                     Method mRecall = msgRecord.getClass().getMethod("getRecallTime");
@@ -182,15 +358,23 @@ public class BubbleBadgeHelper {
                 }
             }
 
-            boolean isRecalled = recallOn && ((recallTime > 0) || AntiRecallFeature.isRecalled(msgSeq));
-            if (recallTime > 0 && recallOn) {
-                AntiRecallFeature.recalledMsgSeqs.add(msgSeq);
+            // 4. 复合主键判定：结合会话域判定是否真正被撤回（支持 peerUid 与 peerUin 其一命中即点亮）
+            boolean recalledByKey = AntiRecallFeature.isRecalled(chatType, peerUid, msgSeq);
+            if (!recalledByKey && !peerUin.isEmpty() && !peerUin.equals(peerUid)) {
+                recalledByKey = AntiRecallFeature.isRecalled(chatType, peerUin, msgSeq);
             }
+            boolean isRecalled = recallOn && ((recallTime > 0) || recalledByKey);
+
+            // 5. 发送态物理熔断：正在发送中的消息在客观物理上绝不可能处于撤回状态，坚决熔断假阳性标记！
+            if (sendStatus == 1) { // 1 = SENDING
+                isRecalled = false;
+            }
+
+            // 6. 彻底切断弱序号单向回写污染，杜绝永久感染
 
             boolean isFlash = flashOn && FlashPicFeature.isFlashPic(msgRecord, msgSeq);
 
-            activeBubbleViews.put(rootView, msgSeq);
-            activeLayoutInfos.put(rootView, new LayoutInfo(isGroup, isSelf));
+            activeBubbleViews.put(rootView, bindingInfo);
 
             renderBadges(rootView, isRecalled, isFlash, isGroup, isSelf);
 
@@ -200,24 +384,40 @@ public class BubbleBadgeHelper {
     }
 
     /**
-     * 当收到网络撤回推送时，实时秒级点亮当前屏幕上可见的对应气泡红标
+     * 当收到网络撤回推送时，实时秒级点亮当前屏幕上可见的对应气泡红标（带三元组与 ViewHolder 复用令牌拦截）
      */
-    public static void notifyMessageRecalledRealtime(long targetSeq) {
+    public static void notifyMessageRecalledRealtime(int chatType, String peerUid, long targetSeq) {
         boolean moduleOn = RemoteConfigHelper.isModuleEnabled();
         boolean recallOn = moduleOn && RemoteConfigHelper.isFeatureEnabled(AntiRecallFeature.KEY, true);
-        if (!recallOn) return;
+        if (!recallOn || targetSeq <= 1) return;
 
         synchronized (activeBubbleViews) {
-            for (Map.Entry<ViewGroup, Long> entry : activeBubbleViews.entrySet()) {
-                if (entry.getValue() != null && entry.getValue() == targetSeq) {
+            for (Map.Entry<ViewGroup, BubbleBindingInfo> entry : activeBubbleViews.entrySet()) {
+                BubbleBindingInfo info = entry.getValue();
+                if (info != null && info.matches(chatType, peerUid, targetSeq)) {
                     ViewGroup rootView = entry.getKey();
                     if (rootView != null) {
+                        final BubbleBindingInfo targetInfo = info;
                         rootView.post(() -> {
                             try {
-                                LayoutInfo info = activeLayoutInfos.get(rootView);
-                                boolean isGroup = info != null && info.isGroup;
-                                boolean isSelf = info != null && info.isSelf;
-                                boolean isFlash = FlashPicFeature.isFlashPicBySeq(targetSeq);
+                                // 核心时序防御：校验 View 当前绑定的序号令牌是否仍然完全一致
+                                Object bindToken = rootView.getTag(TAG_KEY_BIND_TOKEN);
+                                if (bindToken == null) {
+                                    AppLogger.d(TAG, "检测到 ViewHolder 已复用，安全跳过过期撤回渲染！targetSeq=" + targetSeq);
+                                    return;
+                                }
+                                if (bindToken instanceof BubbleBindingInfo) {
+                                    if (!((BubbleBindingInfo) bindToken).matches(chatType, peerUid, targetSeq)) {
+                                        AppLogger.d(TAG, "检测到 ViewHolder 令牌不匹配，安全跳过过期撤回渲染！targetSeq=" + targetSeq);
+                                        return;
+                                    }
+                                } else if (bindToken instanceof Long && !bindToken.equals(targetSeq)) {
+                                    return;
+                                }
+
+                                boolean isGroup = targetInfo.isGroup;
+                                boolean isSelf = targetInfo.isSelf;
+                                boolean isFlash = FlashPicFeature.isFlashPic(targetInfo.chatType, targetInfo.peerUid, targetSeq);
                                 renderBadges(rootView, true, isFlash, isGroup, isSelf);
                             } catch (Exception e) {
                                 AppLogger.d(TAG, "notifyMessageRecalledRealtime 渲染异常安全跳过: " + e.getMessage());
@@ -227,6 +427,10 @@ public class BubbleBadgeHelper {
                 }
             }
         }
+    }
+
+    public static void notifyMessageRecalledRealtime(long targetSeq) {
+        notifyMessageRecalledRealtime(0, "", targetSeq);
     }
 
     /**
@@ -240,18 +444,18 @@ public class BubbleBadgeHelper {
             boolean flashOn = moduleOn && RemoteConfigHelper.isFeatureEnabled(FlashPicFeature.KEY, true);
 
             synchronized (activeBubbleViews) {
-                for (Map.Entry<ViewGroup, Long> entry : activeBubbleViews.entrySet()) {
+                for (Map.Entry<ViewGroup, BubbleBindingInfo> entry : activeBubbleViews.entrySet()) {
                     ViewGroup rootView = entry.getKey();
-                    Long msgSeq = entry.getValue();
+                    BubbleBindingInfo info = entry.getValue();
                     if (rootView != null) {
                         if (!recallOn && !flashOn) {
                             hideBadges(rootView);
-                        } else if (msgSeq != null && msgSeq > 0) {
-                            LayoutInfo info = activeLayoutInfos.get(rootView);
-                            boolean isGroup = info != null && info.isGroup;
-                            boolean isSelf = info != null && info.isSelf;
-                            boolean isRecalled = recallOn && AntiRecallFeature.isRecalled(msgSeq);
-                            boolean isFlash = flashOn && FlashPicFeature.isFlashPicBySeq(msgSeq);
+                        } else if (info != null && info.msgSeq > 0) {
+                            boolean isGroup = info.isGroup;
+                            boolean isSelf = info.isSelf;
+                            boolean isRecalled = recallOn && (AntiRecallFeature.isRecalled(info.chatType, info.peerUid, info.msgSeq)
+                                    || (!info.peerUin.isEmpty() && AntiRecallFeature.isRecalled(info.chatType, info.peerUin, info.msgSeq)));
+                            boolean isFlash = flashOn && FlashPicFeature.isFlashPic(info.chatType, info.peerUid, info.msgSeq);
                             renderBadges(rootView, isRecalled, isFlash, isGroup, isSelf);
                         }
                     }
@@ -349,8 +553,9 @@ public class BubbleBadgeHelper {
     }
 
     /**
-     * 运用 ConstraintLayout 原生算法分别精准定位【闪照】与【已撤回】
-     * 锚点严格绑定在真实气泡直接子容器 (bubbleChild) 上，彻底杜绝误锁头像或昵称
+     * 运用 ConstraintLayout$LayoutParams 纯布局参数直接挂载分别精准定位【闪照】与【已撤回】
+     * 废除 ConstraintSet.clone/applyTo，锚点严格绑定在真实气泡直接子容器 (bubbleChild) 上，杜绝全局重新排版
+     * 关键性能优化：优先复用已存在的 LayoutParams 对象，仅当首次初始化或 bubbleId 发生变化时才定点更新反射字段，严禁逐帧重新 createLayoutParams 构造短命对象
      */
     private static void applyConstraints(ViewGroup rootView, View bubbleChild,
                                          View tvFlash, boolean isFlash,
@@ -364,221 +569,200 @@ public class BubbleBadgeHelper {
         int bubbleId = bubbleChild.getId();
         Context ctx = rootView.getContext();
 
-        AppLogger.i(TAG, "【动态气泡锚定】锁定气泡类名: " + bubbleChild.getClass().getName() + ", bubbleId=" + bubbleId + ", 撤回=" + isRecalled + ", 闪照=" + isFlash);
-
-        // 1. 设置原生 LayoutParams 作为坚固底线
-        try {
-            ClassLoader cl = ctx.getClassLoader();
-            Class<?> lpClz = null;
-            try {
-                lpClz = cl != null ? cl.loadClass("androidx.constraintlayout.widget.ConstraintLayout$LayoutParams") : null;
-            } catch (Exception e) {
-                AppLogger.d(TAG, "加载ConstraintLayout$LayoutParams安全跳过: " + e.getMessage());
-            }
-            if (lpClz == null) {
-                lpClz = Class.forName("androidx.constraintlayout.widget.ConstraintLayout$LayoutParams", false, BubbleBadgeHelper.class.getClassLoader());
-            }
-
-            Constructor<?> ctor = lpClz.getConstructor(int.class, int.class);
-
-            if (isRecalled && tvRecall != null) {
-                ViewGroup.LayoutParams lp = (ViewGroup.LayoutParams) ctor.newInstance(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                lpClz.getField("topToTop").set(lp, bubbleId);
-                lpClz.getField("endToEnd").set(lp, bubbleId);
-                ViewGroup.MarginLayoutParams.class.getField("topMargin").setInt(lp, dp2px(ctx, 3f));
-                ViewGroup.MarginLayoutParams.class.getField("rightMargin").setInt(lp, dp2px(ctx, 6f));
-                tvRecall.setLayoutParams(lp);
-            }
-
-            if (isFlash && tvFlash != null) {
-                ViewGroup.LayoutParams lp = (ViewGroup.LayoutParams) ctor.newInstance(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                lpClz.getField("topToTop").set(lp, bubbleId);
-                if (isRecalled && tvRecall != null) {
-                    lpClz.getField("endToStart").set(lp, ID_RECALL_BADGE);
-                    ViewGroup.MarginLayoutParams.class.getField("rightMargin").setInt(lp, dp2px(ctx, 4f));
-                } else {
-                    lpClz.getField("endToEnd").set(lp, bubbleId);
-                    ViewGroup.MarginLayoutParams.class.getField("rightMargin").setInt(lp, dp2px(ctx, 6f));
-                }
-                ViewGroup.MarginLayoutParams.class.getField("topMargin").setInt(lp, dp2px(ctx, 3f));
-                tvFlash.setLayoutParams(lp);
-            }
-
-            if (isRecalled && borderOverlay != null) {
-                ViewGroup.LayoutParams lp = (ViewGroup.LayoutParams) ctor.newInstance(0, 0);
-                lpClz.getField("topToTop").set(lp, bubbleId);
-                lpClz.getField("bottomToBottom").set(lp, bubbleId);
-                lpClz.getField("startToStart").set(lp, bubbleId);
-                lpClz.getField("endToEnd").set(lp, bubbleId);
-                borderOverlay.setLayoutParams(lp);
-            }
-        } catch (Exception e) {
-            AppLogger.d(TAG, "设置LayoutParams兜底安全跳过: " + e.getMessage());
+        ensureLayoutParamsReflection(ctx.getClassLoader());
+        if (!sLpInitialized || sLpClass == null) {
+            return;
         }
 
-        // 2. 运用 ConstraintSet.clone + connect + applyTo 驱动 ConstraintLayout 动态刷新
         try {
-            ClassLoader cl = ctx.getClassLoader();
-            Class<?> csClz = null;
-            try {
-                csClz = cl != null ? cl.loadClass("androidx.constraintlayout.widget.ConstraintSet") : null;
-            } catch (Exception e) {
-                AppLogger.d(TAG, "加载ConstraintSet安全跳过: " + e.getMessage());
-            }
-            if (csClz == null) {
-                csClz = Class.forName("androidx.constraintlayout.widget.ConstraintSet", false, BubbleBadgeHelper.class.getClassLoader());
-            }
-
-            Class<?> clClz = null;
-            try {
-                clClz = cl != null ? cl.loadClass("androidx.constraintlayout.widget.ConstraintLayout") : null;
-            } catch (Exception e) {
-                AppLogger.d(TAG, "加载ConstraintLayout安全跳过: " + e.getMessage());
-            }
-            if (clClz == null) {
-                clClz = Class.forName("androidx.constraintlayout.widget.ConstraintLayout", false, BubbleBadgeHelper.class.getClassLoader());
-            }
-
-            Object cs = csClz.newInstance();
-            Method mClone = csClz.getMethod("clone", clClz);
-            mClone.invoke(cs, rootView);
-
-            Method mConnect5 = csClz.getMethod("connect", int.class, int.class, int.class, int.class, int.class);
-            Method mClear = csClz.getMethod("clear", int.class, int.class);
-            Method mApplyTo = csClz.getMethod("applyTo", clClz);
-
-            // 1. 已撤回位置约束：严格落在气泡/消息本体上方内侧 (topToTop & endToEnd)，坚决不越界跑到名字上！
+            // 1. [已撤回] 徽标：复用已有 LayoutParams，仅当首次初始化或 bubbleId 变动时反射更新约束
             if (isRecalled && tvRecall != null) {
-                mClear.invoke(cs, ID_RECALL_BADGE, CS_START);
-                mClear.invoke(cs, ID_RECALL_BADGE, CS_END);
-                mClear.invoke(cs, ID_RECALL_BADGE, CS_TOP);
-                mClear.invoke(cs, ID_RECALL_BADGE, CS_BOTTOM);
-
-                mConnect5.invoke(cs, ID_RECALL_BADGE, CS_TOP, bubbleId, CS_TOP, dp2px(ctx, 3f));
-                mConnect5.invoke(cs, ID_RECALL_BADGE, CS_END, bubbleId, CS_END, dp2px(ctx, 6f));
-            }
-
-            // 2. 闪照位置约束：若有已撤回则排在已撤回左侧，若无则贴在右上角
-            if (isFlash && tvFlash != null) {
-                mClear.invoke(cs, ID_FLASH_BADGE, CS_START);
-                mClear.invoke(cs, ID_FLASH_BADGE, CS_END);
-                mClear.invoke(cs, ID_FLASH_BADGE, CS_TOP);
-                mClear.invoke(cs, ID_FLASH_BADGE, CS_BOTTOM);
-
-                mConnect5.invoke(cs, ID_FLASH_BADGE, CS_TOP, bubbleId, CS_TOP, dp2px(ctx, 3f));
-                if (isRecalled && tvRecall != null) {
-                    mConnect5.invoke(cs, ID_FLASH_BADGE, CS_END, ID_RECALL_BADGE, CS_START, dp2px(ctx, 4f));
-                } else {
-                    mConnect5.invoke(cs, ID_FLASH_BADGE, CS_END, bubbleId, CS_END, dp2px(ctx, 6f));
+                Object tagRecall = tvRecall.getTag(TAG_KEY_APPLIED_BUBBLE_ID);
+                Integer appliedBubbleId = (tagRecall instanceof Integer) ? (Integer) tagRecall : null;
+                ViewGroup.LayoutParams lp = tvRecall.getLayoutParams();
+                boolean needUpdate = (appliedBubbleId == null || appliedBubbleId != bubbleId || lp == null || !sLpClass.isInstance(lp));
+                if (needUpdate) {
+                    if (lp == null || !sLpClass.isInstance(lp)) {
+                        lp = createLayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    }
+                    if (lp != null) {
+                        sFieldTopToTop.set(lp, bubbleId);
+                        sFieldEndToEnd.set(lp, bubbleId);
+                        int topMargin = dp2px(ctx, 3f);
+                        int rightMargin = dp2px(ctx, 6f);
+                        sFieldTopMargin.setInt(lp, topMargin);
+                        sFieldRightMargin.setInt(lp, rightMargin);
+                        if (lp instanceof ViewGroup.MarginLayoutParams) {
+                            ((ViewGroup.MarginLayoutParams) lp).setMarginEnd(rightMargin);
+                        }
+                        tvRecall.setLayoutParams(lp);
+                        tvRecall.setTag(TAG_KEY_APPLIED_BUBBLE_ID, bubbleId);
+                    }
                 }
             }
 
-            // 3. 红线外框约束：完美重叠贴合在 bubbleChild 的 4 个边缘 (width=0, height=0 MATCH_CONSTRAINT)
-            if (isRecalled && borderOverlay != null) {
-                mClear.invoke(cs, ID_RECALL_BORDER, CS_START);
-                mClear.invoke(cs, ID_RECALL_BORDER, CS_END);
-                mClear.invoke(cs, ID_RECALL_BORDER, CS_TOP);
-                mClear.invoke(cs, ID_RECALL_BORDER, CS_BOTTOM);
-
-                mConnect5.invoke(cs, ID_RECALL_BORDER, CS_START, bubbleId, CS_START, 0);
-                mConnect5.invoke(cs, ID_RECALL_BORDER, CS_END, bubbleId, CS_END, 0);
-                mConnect5.invoke(cs, ID_RECALL_BORDER, CS_TOP, bubbleId, CS_TOP, 0);
-                mConnect5.invoke(cs, ID_RECALL_BORDER, CS_BOTTOM, bubbleId, CS_BOTTOM, 0);
+            // 2. [闪照] 徽标：复用已有 LayoutParams，仅当锚点或 bubbleId 变动时反射更新约束
+            if (isFlash && tvFlash != null) {
+                boolean hasRecall = (isRecalled && tvRecall != null);
+                int flashState = hasRecall ? (-bubbleId) : bubbleId;
+                Object tagFlash = tvFlash.getTag(TAG_KEY_APPLIED_BUBBLE_ID);
+                Integer appliedState = (tagFlash instanceof Integer) ? (Integer) tagFlash : null;
+                ViewGroup.LayoutParams lp = tvFlash.getLayoutParams();
+                boolean needUpdate = (appliedState == null || appliedState != flashState || lp == null || !sLpClass.isInstance(lp));
+                if (needUpdate) {
+                    if (lp == null || !sLpClass.isInstance(lp)) {
+                        lp = createLayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    }
+                    if (lp != null) {
+                        sFieldTopToTop.set(lp, bubbleId);
+                        int topMargin = dp2px(ctx, 3f);
+                        sFieldTopMargin.setInt(lp, topMargin);
+                        if (hasRecall) {
+                            sFieldEndToStart.set(lp, ID_RECALL_BADGE);
+                            sFieldEndToEnd.set(lp, -1);
+                            int rightMargin = dp2px(ctx, 4f);
+                            sFieldRightMargin.setInt(lp, rightMargin);
+                            if (lp instanceof ViewGroup.MarginLayoutParams) {
+                                ((ViewGroup.MarginLayoutParams) lp).setMarginEnd(rightMargin);
+                            }
+                        } else {
+                            sFieldEndToEnd.set(lp, bubbleId);
+                            sFieldEndToStart.set(lp, -1);
+                            int rightMargin = dp2px(ctx, 6f);
+                            sFieldRightMargin.setInt(lp, rightMargin);
+                            if (lp instanceof ViewGroup.MarginLayoutParams) {
+                                ((ViewGroup.MarginLayoutParams) lp).setMarginEnd(rightMargin);
+                            }
+                        }
+                        tvFlash.setLayoutParams(lp);
+                        tvFlash.setTag(TAG_KEY_APPLIED_BUBBLE_ID, flashState);
+                    }
+                }
             }
 
-            mApplyTo.invoke(cs, rootView);
-        } catch (Throwable t) {
-            AppLogger.d(TAG, "ConstraintSet.applyTo 降级完成: " + t.getMessage());
+            // 3. [撤回红框] 覆盖层：复用已有 LayoutParams，仅当首次初始化或 bubbleId 变动时反射更新约束
+            if (isRecalled && borderOverlay != null) {
+                Object tagBorder = borderOverlay.getTag(TAG_KEY_APPLIED_BUBBLE_ID);
+                Integer appliedBubbleId = (tagBorder instanceof Integer) ? (Integer) tagBorder : null;
+                ViewGroup.LayoutParams lp = borderOverlay.getLayoutParams();
+                boolean needUpdate = (appliedBubbleId == null || appliedBubbleId != bubbleId || lp == null || !sLpClass.isInstance(lp));
+                if (needUpdate) {
+                    if (lp == null || !sLpClass.isInstance(lp)) {
+                        lp = createLayoutParams(0, 0);
+                    }
+                    if (lp != null) {
+                        sFieldTopToTop.set(lp, bubbleId);
+                        sFieldBottomToBottom.set(lp, bubbleId);
+                        sFieldStartToStart.set(lp, bubbleId);
+                        sFieldEndToEnd.set(lp, bubbleId);
+                        borderOverlay.setLayoutParams(lp);
+                        borderOverlay.setTag(TAG_KEY_APPLIED_BUBBLE_ID, bubbleId);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            AppLogger.d(TAG, "设置 LayoutParams 异常: " + e.getMessage());
+        }
+    }
+
+    private static synchronized void ensureLayoutParamsReflection(ClassLoader cl) {
+        if (sLpInitialized) return;
+        try {
+            Class<?> lpClz = null;
+            if (cl != null) {
+                try {
+                    lpClz = cl.loadClass("androidx.constraintlayout.widget.ConstraintLayout$LayoutParams");
+                } catch (ClassNotFoundException ignored) {
+                }
+            }
+            if (lpClz == null) {
+                try {
+                    lpClz = Class.forName("androidx.constraintlayout.widget.ConstraintLayout$LayoutParams", false, BubbleBadgeHelper.class.getClassLoader());
+                } catch (ClassNotFoundException ignored) {
+                }
+            }
+            if (lpClz != null) {
+                sLpClass = lpClz;
+                sLpCtor = lpClz.getConstructor(int.class, int.class);
+                sLpCtor.setAccessible(true);
+                sFieldTopToTop = lpClz.getField("topToTop");
+                sFieldTopToTop.setAccessible(true);
+                sFieldEndToEnd = lpClz.getField("endToEnd");
+                sFieldEndToEnd.setAccessible(true);
+                sFieldBottomToBottom = lpClz.getField("bottomToBottom");
+                sFieldBottomToBottom.setAccessible(true);
+                sFieldStartToStart = lpClz.getField("startToStart");
+                sFieldStartToStart.setAccessible(true);
+                sFieldEndToStart = lpClz.getField("endToStart");
+                sFieldEndToStart.setAccessible(true);
+
+                try {
+                    sFieldTopMargin = lpClz.getField("topMargin");
+                } catch (NoSuchFieldException e) {
+                    sFieldTopMargin = ViewGroup.MarginLayoutParams.class.getField("topMargin");
+                }
+                sFieldTopMargin.setAccessible(true);
+
+                try {
+                    sFieldRightMargin = lpClz.getField("rightMargin");
+                } catch (NoSuchFieldException e) {
+                    sFieldRightMargin = ViewGroup.MarginLayoutParams.class.getField("rightMargin");
+                }
+                sFieldRightMargin.setAccessible(true);
+
+                sLpInitialized = true;
+                AppLogger.d(TAG, "ConstraintLayout$LayoutParams 反射缓存初始化成功");
+            }
+        } catch (Exception e) {
+            AppLogger.d(TAG, "ConstraintLayout$LayoutParams 反射缓存初始化安全跳过: " + e.getMessage());
+        }
+    }
+
+    private static ViewGroup.LayoutParams createLayoutParams(int width, int height) {
+        if (sLpCtor == null) return null;
+        try {
+            return (ViewGroup.LayoutParams) sLpCtor.newInstance(width, height);
+        } catch (Exception e) {
+            AppLogger.d(TAG, "实例化 ConstraintLayout$LayoutParams 失败: " + e.getMessage());
+            return null;
         }
     }
 
     /**
      * 精确获取当前消息气泡/图片在 rootView 下的直接子 View
-     * 严守强类型断言，彻底排除头像 (head_icon) 与群昵称 (nick_name)，锁定真实气泡
+     * 优先从 View Tag 缓存中读取已识别的目标 View，消除滑动路径中的递归与深度扫描
      */
     private static View findBubbleChild(ViewGroup root) {
         if (root == null) return null;
 
-        // 策略 1: 优先使用来自 BaseContentComponent (A1/R0/V0) 动态回溯锁定的 100% 精确映射
-        java.lang.ref.WeakReference<View> ref = rootToBubbleChild.get(root);
-        View cached = ref != null ? ref.get() : null;
-        if (cached != null && cached.getParent() == root) {
-            return cached;
+        // 策略 1: 优先从 View Tag 缓存读取已缓存的目标 View，若命中且 parent == root 直接返回
+        Object tagVal = root.getTag(TAG_KEY_BUBBLE_CHILD);
+        if (tagVal instanceof View) {
+            View cached = (View) tagVal;
+            if (cached.getParent() == root) {
+                return cached;
+            }
         }
 
-        // 策略 2: 扫描官方专属气泡类名 BubbleLayoutCompatPress (TimTool / TCQT / QFun 权威标准)
+        // 策略 2: 优先使用来自 BaseContentComponent (A1/R0/V0) 动态回溯锁定的 100% 精确映射
+        java.lang.ref.WeakReference<View> ref = rootToBubbleChild.get(root);
+        View compChild = ref != null ? ref.get() : null;
+        if (compChild != null && compChild.getParent() == root) {
+            root.setTag(TAG_KEY_BUBBLE_CHILD, compChild);
+            return compChild;
+        }
+
+        // 策略 3: 首次通过 BubbleLayoutCompatPress / bubble.BubbleLayout 识别后立即存入 root.setTag
         for (int i = 0; i < root.getChildCount(); i++) {
             View child = root.getChildAt(i);
+            if (child == null) continue;
             String clsName = child.getClass().getName();
             if (clsName.contains("BubbleLayoutCompatPress") || clsName.contains("bubble.BubbleLayout")) {
+                root.setTag(TAG_KEY_BUBBLE_CHILD, child);
                 return child;
             }
         }
 
-        // 策略 3: 递归扫描子树，查找内部包裹 BubbleLayoutCompatPress 的直接子容器
-        for (int i = 0; i < root.getChildCount(); i++) {
-            View child = root.getChildAt(i);
-            if (child.getId() == ID_FLASH_BADGE || child.getId() == ID_RECALL_BADGE || child.getId() == ID_BADGE_CONTAINER) {
-                continue;
-            }
-            if (child instanceof ViewGroup) {
-                View inner = findBubbleViewRecursive((ViewGroup) child, 3);
-                if (inner != null) {
-                    return child;
-                }
-            }
-        }
-
-        // 策略 4: 拓扑结构过滤：排除时间戳、昵称与头像，锁定消息内容主体容器
-        int avatarMaxPx = dp2px(root.getContext(), 56f);
-        for (int i = 0; i < root.getChildCount(); i++) {
-            View child = root.getChildAt(i);
-            if (child.getId() == ID_FLASH_BADGE || child.getId() == ID_RECALL_BADGE || child.getId() == ID_BADGE_CONTAINER) {
-                continue;
-            }
-            if (!(child instanceof ViewGroup)) continue;
-
-            ViewGroup vg = (ViewGroup) child;
-            ViewGroup.LayoutParams lp = vg.getLayoutParams();
-            // 头像为固定 <= 56dp 的小方块，彻底排除
-            if (lp != null && lp.width > 0 && lp.width <= avatarMaxPx && lp.height > 0 && lp.height <= avatarMaxPx) {
-                continue;
-            }
-
-            // 检查子树：气泡容器内部必定包含至少 2 层嵌套与内容 View
-            if (vg.getChildCount() > 0 && hasMessageContent(vg)) {
-                return child;
-            }
-        }
-        return null;
-    }
-
-    private static boolean hasMessageContent(ViewGroup vg) {
-        if (vg == null) return false;
-        for (int i = 0; i < vg.getChildCount(); i++) {
-            View c = vg.getChildAt(i);
-            if (c instanceof ViewGroup && ((ViewGroup) c).getChildCount() > 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static View findBubbleViewRecursive(ViewGroup parent, int depth) {
-        if (parent == null || depth <= 0) return null;
-        for (int i = 0; i < parent.getChildCount(); i++) {
-            View child = parent.getChildAt(i);
-            String name = child.getClass().getName();
-            if (name.contains("BubbleLayoutCompatPress") || name.contains("bubble.BubbleLayout")) {
-                return child;
-            }
-            if (child instanceof ViewGroup) {
-                View v = findBubbleViewRecursive((ViewGroup) child, depth - 1);
-                if (v != null) return v;
-            }
-        }
         return null;
     }
 

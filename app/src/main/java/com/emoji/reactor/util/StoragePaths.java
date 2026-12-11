@@ -121,6 +121,23 @@ public class StoragePaths {
         return new File(getQqMediaEmojiReactorDir(), "config.json");
     }
 
+    // ==================== 发表情悬浮球图标 (SendFaceFeature) ====================
+
+    /** 自定义悬浮球图标 (模块共享目录, 模块 App 读写) */
+    public static File getBallIconFile() {
+        return new File(getSharedDownloadDir(), "send_face_ball_icon.png");
+    }
+
+    /** 自定义悬浮球图标 QQ 媒体目录镜像 (QQ 进程无权限障碍读取) */
+    public static File getQqMediaBallIconFile() {
+        return new File(getQqMediaEmojiReactorDir(), "send_face_ball_icon.png");
+    }
+
+    /** 默认悬浮球图标 (模块 App 图标导出镜像, QQ 进程直读; QQ 进程内无法引用模块 R 资源) */
+    public static File getQqMediaBallDefaultIconFile() {
+        return new File(getQqMediaEmojiReactorDir(), "send_face_ball_default.png");
+    }
+
     public static File getQqMediaAvatarsDir() {
         File dir = new File(getQqMediaEmojiReactorDir(), "custom_avatars");
         if (!dir.exists()) dir.mkdirs();

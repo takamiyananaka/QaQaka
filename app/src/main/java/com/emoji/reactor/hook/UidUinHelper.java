@@ -32,33 +32,43 @@ public class UidUinHelper {
         ensureApi();
     }
 
-    private static synchronized boolean ensureApi() {
+    private static boolean ensureApi() {
         if (sRelationApi != null) return true;
-        if (sClassLoader == null) return false;
-
-        try {
-            Class<?> apiClass = XposedHelpers.findClassIfExists(
-                    "com.tencent.relation.common.api.IRelationNTUinAndUidApi", sClassLoader);
-            if (apiClass != null) {
-                Class<?> qRouteClass = XposedHelpers.findClassIfExists(
-                        "com.tencent.mobileqq.qroute.QRoute", sClassLoader);
-                if (qRouteClass != null) {
-                    Object impl = XposedHelpers.callStaticMethod(qRouteClass, "api", apiClass);
-                    if (impl != null) {
-                        sRelationApi = impl;
-                        sGetUidFromUin = XposedHelpers.findMethodExactIfExists(apiClass, "getUidFromUin", String.class);
-                        sGetUinFromUid = XposedHelpers.findMethodExactIfExists(apiClass, "getUinFromUid", String.class);
-                        AppLogger.i(TAG, "已成功绑定 QQ 官方 IRelationNTUinAndUidApi 双向转换接口！");
-                        // 主动预热所有已配置的 UIN -> UID 映射
-                        warmUpConfiguredUins();
-                        return true;
-                    }
+        synchronized (UidUinHelper.class) {
+            if (sRelationApi != null) return true;
+            if (sClassLoader == null) {
+                ClassLoader ctxCl = Thread.currentThread().getContextClassLoader();
+                if (ctxCl != null) {
+                    sClassLoader = ctxCl;
+                } else {
+                    return false;
                 }
             }
-        } catch (Throwable t) {
-            AppLogger.d(TAG, "ensureApi 尝试中: " + t.getMessage());
+
+            try {
+                Class<?> apiClass = XposedHelpers.findClassIfExists(
+                        "com.tencent.relation.common.api.IRelationNTUinAndUidApi", sClassLoader);
+                if (apiClass != null) {
+                    Class<?> qRouteClass = XposedHelpers.findClassIfExists(
+                            "com.tencent.mobileqq.qroute.QRoute", sClassLoader);
+                    if (qRouteClass != null) {
+                        Object impl = XposedHelpers.callStaticMethod(qRouteClass, "api", apiClass);
+                        if (impl != null) {
+                            sRelationApi = impl;
+                            sGetUidFromUin = XposedHelpers.findMethodExactIfExists(apiClass, "getUidFromUin", String.class);
+                            sGetUinFromUid = XposedHelpers.findMethodExactIfExists(apiClass, "getUinFromUid", String.class);
+                            AppLogger.i(TAG, "已成功绑定 QQ 官方 IRelationNTUinAndUidApi 双向转换接口！");
+                            // 主动预热所有已配置的 UIN -> UID 映射
+                            warmUpConfiguredUins();
+                            return true;
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                AppLogger.d(TAG, "ensureApi 尝试中: " + t.getMessage());
+            }
+            return false;
         }
-        return false;
     }
 
     private static final java.util.concurrent.atomic.AtomicBoolean sIsWarmingUp = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -104,17 +114,77 @@ public class UidUinHelper {
         uin = uin.trim();
         uid = uid.trim();
         if (uin.isEmpty() || uid.isEmpty() || "0".equals(uin)) return;
+        try {
+            long uinNum = Long.parseLong(uin);
+            if (uinNum <= 10000L) return;
+        } catch (Exception e) {
+            return;
+        }
 
         uinToUidMap.put(uin, uid);
         uidToUinMap.put(uid, uin);
         RemoteConfigHelper.linkUidToUin(uid, uin);
     }
 
+    /**
+     * 校验字符串是否为纯数字
+     */
+    public static boolean isDigits(String str) {
+        if (str == null || str.isEmpty()) return false;
+        int len = str.length();
+        for (int i = 0; i < len; i++) {
+            char c = str.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
+    /**
+     * 安全反射获取当前登录 QQ 账号的 UIN (纯数字字符串)
+     * 对应 MobileQQ.sMobileQQ.peekAppRuntime().getCurrentAccountUin()
+     * 异常安全兜底返回空字符串
+     */
+    public static String getCurrentAccountUin() {
+        try {
+            ClassLoader cl = sClassLoader;
+            if (cl == null) {
+                cl = Thread.currentThread().getContextClassLoader();
+            }
+            if (cl != null) {
+                Class<?> mobileQQClass = XposedHelpers.findClassIfExists("mqq.app.MobileQQ", cl);
+                if (mobileQQClass != null) {
+                    Object mobileQQ = XposedHelpers.getStaticObjectField(mobileQQClass, "sMobileQQ");
+                    if (mobileQQ != null) {
+                        Object appRuntime = XposedHelpers.callMethod(mobileQQ, "peekAppRuntime");
+                        if (appRuntime != null) {
+                            Object uinObj = XposedHelpers.callMethod(appRuntime, "getCurrentAccountUin");
+                            if (uinObj != null) {
+                                String uin = uinObj.toString().trim();
+                                if (!uin.isEmpty() && !"0".equals(uin)) {
+                                    return uin;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            AppLogger.d(TAG, "getCurrentAccountUin 反射安全跳过: " + t.getMessage());
+        }
+        return "";
+    }
+
     public static String getUidFromUin(String uin) {
-        if (uin == null || uin.trim().isEmpty()) return null;
+        if (uin == null) return null;
         uin = uin.trim();
+        if (uin.isEmpty() || "0".equals(uin)) return null;
+
+        if (RemoteConfigHelper.isNtUid(uin)) {
+            return uin;
+        }
+
         String cached = uinToUidMap.get(uin);
-        if (cached != null) return cached;
+        if (cached != null && !cached.isEmpty()) return cached;
 
         ensureApi();
 
@@ -122,12 +192,14 @@ public class UidUinHelper {
             try {
                 Object res = sGetUidFromUin.invoke(sRelationApi, uin);
                 AppLogger.d(TAG, "IRelationNTUinAndUidApi.getUidFromUin(" + uin + ") 返回: " + res);
-                if (res instanceof String && !((String) res).isEmpty()) {
-                    String uid = (String) res;
-                    uinToUidMap.put(uin, uid);
-                    uidToUinMap.put(uid, uin);
-                    RemoteConfigHelper.linkUidToUin(uid, uin);
-                    return uid;
+                if (res instanceof String) {
+                    String uid = ((String) res).trim();
+                    if (!uid.isEmpty()) {
+                        uinToUidMap.put(uin, uid);
+                        uidToUinMap.put(uid, uin);
+                        RemoteConfigHelper.linkUidToUin(uid, uin);
+                        return uid;
+                    }
                 }
             } catch (Throwable t) {
                 AppLogger.d(TAG, "getUidFromUin 调用失败: " + t.getMessage());
@@ -137,10 +209,16 @@ public class UidUinHelper {
     }
 
     public static String getUinFromUid(String uid) {
-        if (uid == null || uid.trim().isEmpty()) return null;
+        if (uid == null) return null;
         uid = uid.trim();
+        if (uid.isEmpty()) return null;
+
+        if (RemoteConfigHelper.isNumericUin(uid)) {
+            return uid;
+        }
+
         String cached = uidToUinMap.get(uid);
-        if (cached != null) return cached;
+        if (cached != null && !cached.isEmpty()) return cached;
 
         ensureApi();
 
@@ -148,12 +226,14 @@ public class UidUinHelper {
             try {
                 Object res = sGetUinFromUid.invoke(sRelationApi, uid);
                 AppLogger.d(TAG, "IRelationNTUinAndUidApi.getUinFromUid(" + uid + ") 返回: " + res);
-                if (res instanceof String && !((String) res).isEmpty()) {
-                    String uin = (String) res;
-                    uidToUinMap.put(uid, uin);
-                    uinToUidMap.put(uin, uid);
-                    RemoteConfigHelper.linkUidToUin(uid, uin);
-                    return uin;
+                if (res instanceof String) {
+                    String uin = ((String) res).trim();
+                    if (!uin.isEmpty() && !"0".equals(uin)) {
+                        uidToUinMap.put(uid, uin);
+                        uinToUidMap.put(uin, uid);
+                        RemoteConfigHelper.linkUidToUin(uid, uin);
+                        return uin;
+                    }
                 }
             } catch (Throwable t) {
                 AppLogger.d(TAG, "getUinFromUid 调用失败: " + t.getMessage());

@@ -48,11 +48,15 @@ public class RemoteConfigHelper {
     }
 
     private static volatile List<EmojiGroup> memoryCachedGroups;
+    private static volatile List<Integer> memoryFacePanelIds;
     private static volatile Boolean memoryEnabled = null;
     private static volatile String memoryCustomIconBase64 = null;
     private static final Map<String, Boolean> memoryFeatureMap = new java.util.concurrent.ConcurrentHashMap<>();
     private static final Map<String, String> memoryCustomAvatarMap = new java.util.concurrent.ConcurrentHashMap<>();
     private static final Map<String, String> sUidToUinMap = new java.util.concurrent.ConcurrentHashMap<>();
+    // [P0-2 修复] 按需 Provider 拉取的去重集合：本会话已尝试拉取的 uin，避免渲染热路径反复 IPC
+    private static final java.util.Set<String> sProviderFetchedUins =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
     private static volatile boolean sAvatarsConfigLoaded = false;
     private static volatile XSharedPreferences xsp;
 
@@ -61,11 +65,13 @@ public class RemoteConfigHelper {
      */
     public static synchronized void invalidateCache() {
         memoryCachedGroups = null;
+        memoryFacePanelIds = null;
         memoryEnabled = null;
         memoryCustomIconBase64 = null;
         memoryFeatureMap.clear();
         memoryCustomAvatarMap.clear();
         sUidToUinMap.clear();
+        sProviderFetchedUins.clear();
         sAvatarsConfigLoaded = false;
         AppLogger.i(TAG, "已重置 QQ 进程内配置内存缓存");
     }
@@ -98,6 +104,58 @@ public class RemoteConfigHelper {
         }
     }
 
+    /**
+     * 判断字符串是否为 5~12 位纯数字格式的 QQ 号 (UIN)
+     */
+    public static boolean isNumericUin(String s) {
+        if (s == null) return false;
+        s = s.trim();
+        int len = s.length();
+        if (len < 5 || len > 12) return false;
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        try {
+            long val = Long.parseLong(s);
+            if (val <= 10000L) return false;
+        } catch (Exception e) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * 判断字符串是否为 QQ NT UID 格式
+     * 带 "u_" 前缀（8~32位），或 8~16 位包含字母/下划线/连字符（[a-zA-Z0-9_-]+ 且含非数字）
+     */
+    public static boolean isNtUid(String s) {
+        if (s == null) return false;
+        s = s.trim();
+        int len = s.length();
+        if (s.startsWith("u_") && len >= 8 && len <= 32) {
+            return true;
+        }
+        if (len >= 8 && len <= 16) {
+            boolean hasNonDigit = false;
+            for (int i = 0; i < len; i++) {
+                char c = s.charAt(i);
+                boolean isAllowed = (c >= '0' && c <= '9')
+                        || (c >= 'a' && c <= 'z')
+                        || (c >= 'A' && c <= 'Z')
+                        || c == '_' || c == '-';
+                if (!isAllowed) {
+                    return false;
+                }
+                if (c < '0' || c > '9') {
+                    hasNonDigit = true;
+                }
+            }
+            return hasNonDigit;
+        }
+        return false;
+    }
+
     public static String getCustomAvatarPath(String id) {
         if (id == null || id.trim().isEmpty()) return null;
         id = id.trim();
@@ -122,14 +180,23 @@ public class RemoteConfigHelper {
         }
 
         // 2. 双向映射互查
-        String mappedId = id.startsWith("u_") ? sUidToUinMap.get(id) : null;
-        if (mappedId == null || mappedId.isEmpty()) {
-            mappedId = id.startsWith("u_") ? UidUinHelper.getUinFromUid(id) : UidUinHelper.getUidFromUin(id);
-        }
-        if (mappedId != null && !mappedId.isEmpty()) {
-            if (id.startsWith("u_")) {
+        String mappedId = null;
+        if (isNtUid(id)) {
+            mappedId = sUidToUinMap.get(id);
+            if (mappedId == null || mappedId.isEmpty()) {
+                mappedId = UidUinHelper.getUinFromUid(id);
+            }
+            if (mappedId != null && !mappedId.isEmpty()) {
                 sUidToUinMap.put(id, mappedId);
             }
+        } else if (isNumericUin(id)) {
+            mappedId = UidUinHelper.getUidFromUin(id);
+            if (mappedId != null && !mappedId.isEmpty()) {
+                sUidToUinMap.put(mappedId, id);
+            }
+        }
+
+        if (mappedId != null && !mappedId.isEmpty()) {
             String mappedPath = memoryCustomAvatarMap.get(mappedId);
             if (mappedPath != null && isFileValid(mappedPath)) {
                 memoryCustomAvatarMap.put(id, mappedPath);
@@ -138,13 +205,11 @@ public class RemoteConfigHelper {
         }
 
         // 3. 确定关联的目标 UIN
-        String targetUin = id.startsWith("u_") ? mappedId : id;
-        if (targetUin == null || targetUin.isEmpty()) {
-            targetUin = id;
-        }
+        String targetUin = (mappedId != null && !mappedId.isEmpty()) ? mappedId : id;
 
-        // 4. 严格受控过滤：如果既不是受控 UIN，也没有任何配置关联，直接短路保护正常好友与群友
+        // 4. 严格受控过滤：白名单受控判定扩展为双向容错，保护正常好友与群友
         boolean isConfigured = getAllConfiguredUins().contains(targetUin)
+                || getAllConfiguredUins().contains(id)
                 || memoryCustomAvatarMap.containsKey(targetUin)
                 || memoryCustomAvatarMap.containsKey(id);
         if (!isConfigured) {
@@ -159,30 +224,25 @@ public class RemoteConfigHelper {
             AppLogger.i(TAG, "【命中QQ私有目录头像】ID=" + id + " -> " + validPath);
             return validPath;
         }
+        if (!targetUin.equals(id)) {
+            File qqInternalFallback = new File(getQqAvatarDir(null), id + ".png");
+            if (qqInternalFallback.exists() && qqInternalFallback.length() > 0 && qqInternalFallback.canRead()) {
+                String validPath = qqInternalFallback.getAbsolutePath();
+                memoryCustomAvatarMap.put(id, validPath);
+                AppLogger.i(TAG, "【命中QQ私有目录头像(兜底)】ID=" + id + " -> " + validPath);
+                return validPath;
+            }
+        }
 
         // 6. 检查 QQ 自身媒体目录镜像 (Android/media/com.tencent.mobileqq/emoji_reactor/custom_avatars/<uin>.png)
-        File qqMediaAvatar = StoragePaths.getQqAvatarFile(targetUin);
-        if (qqMediaAvatar.exists() && qqMediaAvatar.length() > 0) {
-            if (isFileValid(qqMediaAvatar.getAbsolutePath())) {
-                String validPath = qqMediaAvatar.getAbsolutePath();
-                memoryCustomAvatarMap.put(id, validPath);
-                AppLogger.i(TAG, "【命中QQ媒体目录头像】ID=" + id + " -> " + validPath);
-                return validPath;
-            } else {
-                // 如果媒体目录文件存在但跨应用权限受限，尝试直接以流模式读出并写入私有目录
-                try (FileInputStream fis = new FileInputStream(qqMediaAvatar)) {
-                    byte[] b = new byte[(int) qqMediaAvatar.length()];
-                    int r = fis.read(b);
-                    if (r > 0) {
-                        File written = writeAvatarToQqInternal(null, targetUin, b);
-                        if (written != null && written.exists()) {
-                            String validPath = written.getAbsolutePath();
-                            memoryCustomAvatarMap.put(id, validPath);
-                            AppLogger.i(TAG, "【媒体目录文件转存QQ私有目录成功】ID=" + id + " -> " + validPath);
-                            return validPath;
-                        }
-                    }
-                } catch (Throwable ignored) {}
+        String mediaHit = checkAndLoadFromMedia(id, targetUin);
+        if (mediaHit != null) {
+            return mediaHit;
+        }
+        if (!targetUin.equals(id)) {
+            String mediaFallbackHit = checkAndLoadFromMedia(id, id);
+            if (mediaFallbackHit != null) {
+                return mediaFallbackHit;
             }
         }
 
@@ -191,6 +251,66 @@ public class RemoteConfigHelper {
             return directPath;
         }
 
+        // 8. [P0-2 修复] 本地无文件兜底：按需经 Provider METHOD_GET_AVATAR_BYTES 单条拉取头像二进制写盘。
+        //    每会话每 uin 仅拉取一次（sProviderFetchedUins 去重），结果缓存进 memoryCustomAvatarMap。
+        //    替代原 get_config Bundle 全量打包（致 Binder 1MB 溢出 → 配置通道失败 → 头像功能整体失效，症状①）。
+        String fetched = tryFetchAvatarFromProvider(targetUin);
+        if (fetched != null) {
+            memoryCustomAvatarMap.put(id, fetched);
+            return fetched;
+        }
+        if (!targetUin.equals(id)) {
+            String fetched2 = tryFetchAvatarFromProvider(id);
+            if (fetched2 != null) {
+                memoryCustomAvatarMap.put(id, fetched2);
+                return fetched2;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * [P0-2 修复] 按需经 Provider 单条拉取头像二进制并写盘，会话级去重防反复 IPC。
+     */
+    private static String tryFetchAvatarFromProvider(String uin) {
+        if (uin == null || uin.isEmpty() || !isAllowedAvatarKey(uin)) return null;
+        if (!sProviderFetchedUins.add(uin)) return null; // 本会话已尝试过
+        try {
+            return fetchAndCacheAvatarFromProvider(getSafeContext(null), uin);
+        } catch (Throwable t) {
+            AppLogger.d(TAG, "tryFetchAvatarFromProvider 安全跳过: " + uin + ", " + t.getMessage());
+            return null;
+        }
+    }
+
+    private static String checkAndLoadFromMedia(String cacheKey, String targetKey) {
+        File qqMediaAvatar = StoragePaths.getQqAvatarFile(targetKey);
+        if (qqMediaAvatar.exists() && qqMediaAvatar.length() > 0) {
+            if (isFileValid(qqMediaAvatar.getAbsolutePath())) {
+                String validPath = qqMediaAvatar.getAbsolutePath();
+                memoryCustomAvatarMap.put(cacheKey, validPath);
+                AppLogger.i(TAG, "【命中QQ媒体目录头像】ID=" + cacheKey + " -> " + validPath);
+                return validPath;
+            } else {
+                // 如果媒体目录文件存在但跨应用权限受限，尝试直接以流模式读出并写入私有目录
+                try (FileInputStream fis = new FileInputStream(qqMediaAvatar)) {
+                    byte[] b = new byte[(int) qqMediaAvatar.length()];
+                    int r = fis.read(b);
+                    if (r > 0) {
+                        File written = writeAvatarToQqInternal(null, targetKey, b);
+                        if (written != null && written.exists()) {
+                            String validPath = written.getAbsolutePath();
+                            memoryCustomAvatarMap.put(cacheKey, validPath);
+                            AppLogger.i(TAG, "【媒体目录文件转存QQ私有目录成功】ID=" + cacheKey + " -> " + validPath);
+                            return validPath;
+                        }
+                    }
+                } catch (Exception e) {
+                    AppLogger.d(TAG, "从媒体目录转存QQ私有目录异常: " + e.getMessage());
+                }
+            }
+        }
         return null;
     }
 
@@ -210,12 +330,112 @@ public class RemoteConfigHelper {
         return fallback;
     }
 
+    /**
+     * 合法自定义头像键校验：仅接受 5~12 位纯数字 UIN 或 QQ NT UID ("u_" 前缀 8~32 位)。
+     * 杜绝路径穿越字符 (../, /, \, :) 等被当作 uin 拼入文件名。
+     */
+    private static boolean isAllowedAvatarKey(String uin) {
+        if (uin == null) return false;
+        return isNumericUin(uin) || isNtUid(uin);
+    }
+
+    /**
+     * [P0-1 安全修复] 头像 imagePath 白名单：canonical path 必须落在受控头像目录之内。
+     * 受控根目录：QQ 私有头像目录、QQ 媒体头像目录、模块 App 自身 files 目录。
+     * 杜绝 imagePath 指向 QQ 任意文件被 BitmapFactory.decodeFile 读出展示（任意读）。
+     */
+    public static boolean isAvatarPathAllowed(String path) {
+        if (path == null || path.isEmpty()) return false;
+        try {
+            File f = new File(path).getCanonicalFile();
+            String fp = f.getAbsolutePath();
+            java.util.List<File> roots = new ArrayList<>(3);
+            roots.add(getQqAvatarDir(null).getCanonicalFile());
+            File mediaDir = StoragePaths.getQqMediaAvatarsDir();
+            if (mediaDir != null) roots.add(mediaDir.getCanonicalFile());
+            // 模块 App 自身 files 目录（裁剪暂存等）
+            Context modCtx = null;
+            try {
+                // 模块 App 上下文仅在模块 App 进程内可用；QQ 进程内此通道走 Provider，imagePath 通常已落在上面两个根
+                Class<?> mh = Class.forName("com.emoji.reactor.hook.MainHook");
+                java.lang.reflect.Method getApp = mh.getMethod("getAppContext");
+                Object ctx = getApp.invoke(null);
+                if (ctx instanceof Context) modCtx = (Context) ctx;
+            } catch (Throwable ignored) { AppLogger.logOnce(TAG, "modCtx-lookup", ignored); }
+            if (modCtx != null) {
+                roots.add(modCtx.getFilesDir().getCanonicalFile());
+            }
+            for (File root : roots) {
+                String rp = root.getAbsolutePath();
+                if (fp.equals(rp) || fp.startsWith(rp + File.separator)) {
+                    return true;
+                }
+            }
+        } catch (Throwable t) {
+            AppLogger.d(TAG, "isAvatarPathAllowed 校验异常: " + t.getMessage());
+        }
+        return false;
+    }
+
+    /**
+     * [P0-1 安全修复] 孤儿头像清理（带双重校验）：
+     * 仅删除①文件名(去 .png)为合法 UIN/UID、②canonical path 位于目标目录内、③且不在 incomingActiveUins 集合中的 .png。
+     * 杜绝攻击者构造空/部分 JSON 触发批量删除非头像文件或越界文件。
+     */
+    private static void purgeOrphanAvatars(File dir, java.util.Set<String> incomingActiveUins) {
+        if (dir == null || !dir.exists() || !dir.isDirectory()) return;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        String dirCanon;
+        try {
+            dirCanon = dir.getCanonicalPath();
+        } catch (Throwable t) {
+            AppLogger.d(TAG, "purgeOrphanAvatars 获取目录 canonical 失败: " + t.getMessage());
+            return;
+        }
+        for (File of : files) {
+            String name = of.getName();
+            if (!name.endsWith(".png")) continue;
+            String u = name.substring(0, name.length() - 4);
+            // 校验①：文件名必须是合法 UIN/UID
+            if (!isAllowedAvatarKey(u)) {
+                continue;
+            }
+            // 校验②：canonical path 必须位于目标目录内
+            try {
+                String ofCanon = of.getCanonicalPath();
+                if (!ofCanon.equals(dirCanon) && !ofCanon.startsWith(dirCanon + File.separator)) {
+                    continue;
+                }
+            } catch (Throwable t) {
+                continue;
+            }
+            // 校验③：不在活跃集合中即删除
+            if (!incomingActiveUins.contains(u)) {
+                of.delete();
+                AppLogger.i(TAG, "【物理删除已停用头像】" + of.getAbsolutePath());
+            }
+        }
+    }
+
     public static File writeAvatarToQqInternal(Context context, String uin, byte[] bytes) {
         if (uin == null || uin.isEmpty() || bytes == null || bytes.length == 0) return null;
+        // [P0-1 安全修复] uin 必须是合法 UIN/UID，杜绝 "../shared_prefs/evil" 等路径穿越
+        if (!isAllowedAvatarKey(uin)) {
+            AppLogger.w(TAG, "writeAvatarToQqInternal 拒绝非合法 uin: " + uin);
+            return null;
+        }
         try {
             File dir = getQqAvatarDir(context);
             if (!dir.exists()) dir.mkdirs();
             File target = new File(dir, uin + ".png");
+            // [P0-1 安全修复] canonical path 必须位于头像目录内，双重防穿越
+            String targetCanon = target.getCanonicalPath();
+            String dirCanon = dir.getCanonicalPath();
+            if (!targetCanon.startsWith(dirCanon + File.separator) && !targetCanon.equals(dirCanon)) {
+                AppLogger.w(TAG, "writeAvatarToQqInternal 拒绝越界路径: " + targetCanon + " (dir=" + dirCanon + ")");
+                return null;
+            }
             try (java.io.FileOutputStream fos = new java.io.FileOutputStream(target, false)) {
                 fos.write(bytes);
                 fos.flush();
@@ -262,6 +482,12 @@ public class RemoteConfigHelper {
         uid = uid.trim();
         uin = uin.trim();
         if (uid.isEmpty() || uin.isEmpty()) return;
+        try {
+            long uinNum = Long.parseLong(uin);
+            if (uinNum <= 10000L) return;
+        } catch (Exception e) {
+            return;
+        }
         sUidToUinMap.put(uid, uin);
         sUidToUinMap.put(uin, uid);
         String path = memoryCustomAvatarMap.get(uin);
@@ -281,7 +507,7 @@ public class RemoteConfigHelper {
         }
         java.util.Set<String> set = new java.util.HashSet<>();
         for (String k : memoryCustomAvatarMap.keySet()) {
-            if (k != null && !k.isEmpty() && !k.startsWith("u_")) {
+            if (k != null && !k.isEmpty() && !isNtUid(k)) {
                 set.add(k);
             }
         }
@@ -315,6 +541,14 @@ public class RemoteConfigHelper {
         }
         memoryEnabled = true;
         return true;
+    }
+
+    /**
+     * 纯内存只读查询功能开关缓存，绝不在热路径触发同步 IPC 或文件 I/O
+     */
+    public static Boolean getCachedFeatureEnabled(String key) {
+        if (key == null) return null;
+        return memoryFeatureMap.get(key);
     }
 
     public static boolean isFeatureEnabled(String key, boolean defaultVal) {
@@ -353,6 +587,41 @@ public class RemoteConfigHelper {
     }
 
     /**
+     * 获取"发表情"面板白名单表情 ID 列表（QQ 进程内四重穿透读取，保持用户选择顺序）
+     */
+    public static List<Integer> getFacePanelIds(Context context) {
+        List<Integer> cached = memoryFacePanelIds;
+        if (cached != null) {
+            return cached;
+        }
+        Context ctx = getSafeContext(context);
+        reloadFullConfig(ctx);
+        cached = memoryFacePanelIds;
+        if (cached != null) {
+            return cached;
+        }
+        return new ArrayList<>();
+    }
+
+    /**
+     * 解析面板白名单 ID JSON（保序，仅接受 >= 0 的合法 ID）
+     */
+    private static List<Integer> parseFacePanelIds(String jsonStr) {
+        List<Integer> list = new ArrayList<>();
+        if (jsonStr == null || jsonStr.trim().isEmpty()) return list;
+        try {
+            JSONArray array = new JSONArray(jsonStr);
+            for (int i = 0; i < array.length(); i++) {
+                int id = array.optInt(i, -1);
+                if (id >= 0) list.add(id);
+            }
+        } catch (Throwable t) {
+            AppLogger.d(TAG, "parseFacePanelIds 安全跳过: " + t.getMessage());
+        }
+        return list;
+    }
+
+    /**
      * 四重穿透核心：全量配置重载并写入 QQ 本地缓存镜像
      */
     public static synchronized void reloadFullConfig(Context context) {
@@ -384,29 +653,15 @@ public class RemoteConfigHelper {
                             memoryCachedGroups = groups;
                         }
                     }
+                    String panelIdsStr = bundle.getString(ConfigContentProvider.KEY_FACE_PANEL_IDS_JSON, null);
+                    if (panelIdsStr != null && !panelIdsStr.trim().isEmpty()) {
+                        memoryFacePanelIds = parseFacePanelIds(panelIdsStr);
+                    }
                     String avatarsStr = bundle.getString(ConfigContentProvider.KEY_CUSTOM_AVATARS_JSON, null);
                     if (avatarsStr != null && !avatarsStr.trim().isEmpty()) {
                         parseCustomAvatarsJson(avatarsStr);
-                        // 遍历 bundle 附带的头像 bytes 并直接写入 QQ 私有目录
-                        try {
-                            JSONArray aArr = new JSONArray(avatarsStr);
-                            for (int i = 0; i < aArr.length(); i++) {
-                                JSONObject aObj = aArr.getJSONObject(i);
-                                String uin = aObj.optString("uin", "").trim();
-                                if (!uin.isEmpty() && aObj.optBoolean("enabled", true)) {
-                                    byte[] bytes = bundle.getByteArray("avatar_bytes_" + uin);
-                                    if (bytes != null && bytes.length > 0) {
-                                        File qqF = writeAvatarToQqInternal(ctx, uin, bytes);
-                                        if (qqF != null && qqF.exists()) {
-                                            memoryCustomAvatarMap.put(uin, qqF.getAbsolutePath());
-                                            AppLogger.i(TAG, "【Bundle穿透并写入QQ私有目录】UIN=" + uin + " -> " + qqF.getAbsolutePath());
-                                        }
-                                    }
-                                }
-                            }
-                        } catch (Exception e) {
-                            AppLogger.d(TAG, "解析Bundle穿透头像安全跳过: " + e.getMessage());
-                        }
+                        // [P0-2 修复] 头像二进制不再随 get_config Bundle 打包（防 Binder 溢出），
+                        // 改为 getCustomAvatarPath 渲染时按需经 METHOD_GET_AVATAR_BYTES 单条拉取（见 getCustomAvatarPath 兜底）。
                         UidUinHelper.warmUpConfiguredUins();
                     }
                     cacheFullToQqStorage(ctx);
@@ -453,6 +708,9 @@ public class RemoteConfigHelper {
                                 }
                             }
                         }
+                        if (jsonObject.has(ConfigManager.KEY_FACE_PANEL_IDS)) {
+                            memoryFacePanelIds = parseFacePanelIds(jsonObject.optString(ConfigManager.KEY_FACE_PANEL_IDS, "[]"));
+                        }
                         if (jsonObject.has(ConfigManager.KEY_CUSTOM_AVATARS)) {
                             JSONArray aArr = jsonObject.optJSONArray(ConfigManager.KEY_CUSTOM_AVATARS);
                             if (aArr != null) {
@@ -495,6 +753,10 @@ public class RemoteConfigHelper {
                         memoryCachedGroups = groups;
                     }
                 }
+                String pStr = qqSp.getString(ConfigManager.KEY_FACE_PANEL_IDS, null);
+                if (pStr != null && !pStr.trim().isEmpty()) {
+                    memoryFacePanelIds = parseFacePanelIds(pStr);
+                }
                 String aStr = qqSp.getString(ConfigManager.KEY_CUSTOM_AVATARS, null);
                 if (aStr != null && !aStr.trim().isEmpty()) {
                     parseCustomAvatarsJson(aStr);
@@ -531,6 +793,12 @@ public class RemoteConfigHelper {
                         if (!groups.isEmpty()) {
                             memoryCachedGroups = groups;
                         }
+                    }
+                }
+                if (memoryFacePanelIds == null) {
+                    String pStr = xsp.getString(ConfigManager.KEY_FACE_PANEL_IDS, null);
+                    if (pStr != null && !pStr.trim().isEmpty()) {
+                        memoryFacePanelIds = parseFacePanelIds(pStr);
                     }
                 }
                 String aStr = xsp.getString(ConfigManager.KEY_CUSTOM_AVATARS, null);
@@ -573,6 +841,13 @@ public class RemoteConfigHelper {
             }
             if (memoryCachedGroups != null && !memoryCachedGroups.isEmpty()) {
                 editor.putString(ConfigManager.KEY_GROUPS, groupsToJsonString(memoryCachedGroups));
+            }
+            if (memoryFacePanelIds != null && !memoryFacePanelIds.isEmpty()) {
+                JSONArray pArr = new JSONArray();
+                for (Integer id : memoryFacePanelIds) {
+                    if (id != null && id >= 0) pArr.put(id.intValue());
+                }
+                editor.putString(ConfigManager.KEY_FACE_PANEL_IDS, pArr.toString());
             }
             editor.putString(ConfigManager.KEY_CUSTOM_AVATARS, customAvatarsToJsonString());
             editor.apply();
@@ -692,7 +967,12 @@ public class RemoteConfigHelper {
                 String base64 = obj.optString("imageBase64", "");
                 long lastModified = obj.optLong("lastModified", System.currentTimeMillis());
 
-                if (!uin.isEmpty() && enabled) {
+                // [P0-1 安全修复] uin 必须是合法 UIN/UID，杜绝路径穿越键进入映射表与 incomingActiveUins
+                if (!isAllowedAvatarKey(uin)) {
+                    AppLogger.w(TAG, "parseCustomAvatarsJson 拒绝非合法 uin，跳过: " + uin);
+                    continue;
+                }
+                if (enabled) {
                     incomingActiveUins.add(uin);
                     if (!base64.isEmpty()) {
                         try {
@@ -709,6 +989,11 @@ public class RemoteConfigHelper {
                         }
                     }
                     if (!imagePath.isEmpty()) {
+                        // [P0-1 安全修复] imagePath 必须落在受控头像目录内，杜绝指向 QQ 任意文件被解码展示(任意读)
+                        if (!isAvatarPathAllowed(imagePath)) {
+                            AppLogger.w(TAG, "parseCustomAvatarsJson 拒绝越界 imagePath，跳过: " + imagePath);
+                            continue;
+                        }
                         memoryCustomAvatarMap.put(uin, imagePath);
                         AppLogger.i(TAG, "成功载入自定义头像配置: UIN=" + uin + " -> " + imagePath);
                     }
@@ -716,44 +1001,19 @@ public class RemoteConfigHelper {
             }
 
             // 物理遍历并彻底清理 QQ 内部私有目录中已被删除或禁用的孤儿头像文件！
+            // [P0-1 安全修复] 删除前双重校验：① 文件名(去.png)必须是合法 UIN/UID；② canonical path 必须位于头像目录内。
+            // 杜绝攻击者构造空/部分 JSON 触发批量删除非头像文件或越界文件。
             File qqInternalDir = getQqAvatarDir(null);
-            if (qqInternalDir.exists() && qqInternalDir.isDirectory()) {
-                File[] orphanFiles = qqInternalDir.listFiles();
-                if (orphanFiles != null) {
-                    for (File of : orphanFiles) {
-                        String name = of.getName();
-                        if (name.endsWith(".png")) {
-                            String u = name.substring(0, name.length() - 4);
-                            if (!incomingActiveUins.contains(u)) {
-                                of.delete();
-                                AppLogger.i(TAG, "【物理删除已停用QQ私有头像】" + of.getAbsolutePath());
-                            }
-                        }
-                    }
-                }
-            }
+            purgeOrphanAvatars(qqInternalDir, incomingActiveUins);
 
             // 清理 QQ 媒体目录孤儿头像文件
             File qqMediaAvatarsDir = StoragePaths.getQqMediaAvatarsDir();
-            if (qqMediaAvatarsDir.exists() && qqMediaAvatarsDir.isDirectory()) {
-                File[] orphanFiles = qqMediaAvatarsDir.listFiles();
-                if (orphanFiles != null) {
-                    for (File of : orphanFiles) {
-                        String name = of.getName();
-                        if (name.endsWith(".png")) {
-                            String u = name.substring(0, name.length() - 4);
-                            if (!incomingActiveUins.contains(u)) {
-                                of.delete();
-                            }
-                        }
-                    }
-                }
-            }
+            purgeOrphanAvatars(qqMediaAvatarsDir, incomingActiveUins);
 
             // 内存映射表全量 Diff 清理
             for (String cachedKey : new java.util.HashSet<>(memoryCustomAvatarMap.keySet())) {
                 if (cachedKey == null || cachedKey.isEmpty()) continue;
-                String checkUin = cachedKey.startsWith("u_") ? UidUinHelper.getUinFromUid(cachedKey) : cachedKey;
+                String checkUin = isNtUid(cachedKey) ? UidUinHelper.getUinFromUid(cachedKey) : cachedKey;
                 if (checkUin != null && !incomingActiveUins.contains(checkUin)) {
                     memoryCustomAvatarMap.remove(cachedKey);
                 }

@@ -78,7 +78,11 @@ public class EmojiPickerAdapter extends RecyclerView.Adapter<EmojiPickerAdapter.
         long emojiType = item.getRawEmojiType();
         String key = emojiType + "_" + emojiId;
 
-        holder.tvName.setText(item.getName());
+        String displayName = item.getName();
+        if (item.isDynamic() && !displayName.startsWith("🆕")) {
+            displayName = "🆕 " + displayName;
+        }
+        holder.tvName.setText(displayName);
 
         if (item.isEmoji()) {
             // 原生 Emoji 渲染

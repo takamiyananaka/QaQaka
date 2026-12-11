@@ -47,6 +47,9 @@ Desktop.ini
 AGENTS.md
 CODE_REVIEW.md
 *.review.md
+.agent/
+.serena/
+.workbuddy/
 
 # Test harnesses & offline benchmarks (极简模式：测试脚本不入库)
 app/src/test/

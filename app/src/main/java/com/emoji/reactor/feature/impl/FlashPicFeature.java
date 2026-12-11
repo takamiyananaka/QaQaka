@@ -36,12 +36,91 @@ public class FlashPicFeature extends BaseFeature {
     private static final int FLASH_PIC_MASK = com.emoji.reactor.util.QQMsgConstants.FLASH_PIC_SUB_TYPE_MASK; // 0x2000
     private static final int MAX_TRACKED_SEQS = 4096;
 
-    public static final Set<Long> flashPicMsgSeqs = createLruSet(MAX_TRACKED_SEQS);
+    // 静态多层安全反射字段缓存，消除滑动路径与图片加载中的重复 JNI 查表与父类继承盲区
+    private static final Map<String, Field> FIELD_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Field NO_SUCH_FIELD;
+    static {
+        Field f = null;
+        try {
+            f = FlashPicFeature.class.getDeclaredField("TAG");
+        } catch (Exception e) {
+            AppLogger.d(TAG, "初始化 NO_SUCH_FIELD 失败: " + e.getMessage());
+        }
+        NO_SUCH_FIELD = f;
+    }
 
-    private static Set<Long> createLruSet(final int maxEntries) {
-        Map<Long, Boolean> map = Collections.synchronizedMap(new LinkedHashMap<Long, Boolean>(128, 0.75f, true) {
+    /**
+     * 向上递归遍历类继承体系直至 Object.class，安全解析并缓存 Field
+     */
+    public static Field findFieldInHierarchy(Class<?> clazz, String fieldName) {
+        if (clazz == null || fieldName == null || fieldName.isEmpty()) return null;
+        String cacheKey = clazz.getName() + "#" + fieldName;
+        Field cached = FIELD_CACHE.get(cacheKey);
+        if (cached != null) {
+            return (cached == NO_SUCH_FIELD) ? null : cached;
+        }
+        Class<?> curr = clazz;
+        while (curr != null && curr != Object.class) {
+            try {
+                Field f = curr.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                FIELD_CACHE.put(cacheKey, f);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+                // 当前层级无此字段，继续向上查找父类
+            } catch (Exception e) {
+                AppLogger.d(TAG, "findFieldInHierarchy 反射获取字段异常: " + e.getMessage());
+                break;
+            }
+            curr = curr.getSuperclass();
+        }
+        if (NO_SUCH_FIELD != null) {
+            FIELD_CACHE.put(cacheKey, NO_SUCH_FIELD);
+        }
+        return null;
+    }
+
+    public static final class FlashPicKey {
+        public final int chatType;
+        public final String peerUid;
+        public final long msgSeq;
+
+        public FlashPicKey(int chatType, String peerUid, long msgSeq) {
+            this.chatType = chatType;
+            this.peerUid = peerUid != null ? peerUid.trim() : "";
+            this.msgSeq = msgSeq;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof FlashPicKey)) return false;
+            FlashPicKey that = (FlashPicKey) o;
+            return chatType == that.chatType
+                    && msgSeq == that.msgSeq
+                    && peerUid.equals(that.peerUid);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = chatType;
+            result = 31 * result + peerUid.hashCode();
+            result = 31 * result + (int) (msgSeq ^ (msgSeq >>> 32));
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "FlashPicKey{chatType=" + chatType + ", peerUid='" + peerUid + "', msgSeq=" + msgSeq + '}';
+        }
+    }
+
+    public static final Set<FlashPicKey> flashPicKeys = createLruKeySet(MAX_TRACKED_SEQS);
+
+    private static Set<FlashPicKey> createLruKeySet(final int maxEntries) {
+        Map<FlashPicKey, Boolean> map = Collections.synchronizedMap(new LinkedHashMap<FlashPicKey, Boolean>(128, 0.75f, true) {
             @Override
-            protected boolean removeEldestEntry(Map.Entry<Long, Boolean> eldest) {
+            protected boolean removeEldestEntry(Map.Entry<FlashPicKey, Boolean> eldest) {
                 return size() > maxEntries;
             }
         });
@@ -72,30 +151,74 @@ public class FlashPicFeature extends BaseFeature {
         return RemoteConfigHelper.isModuleEnabled() && RemoteConfigHelper.isFeatureEnabled(KEY, true);
     }
 
-    public static boolean isFlashPicBySeq(long msgSeq) {
+    public static boolean isFlashPic(int chatType, String peerUid, long msgSeq) {
         if (!isEnabledRuntime()) return false;
-        return msgSeq > 0 && flashPicMsgSeqs.contains(msgSeq);
+        if (msgSeq <= 0) return false;
+        String safeUid = peerUid != null ? peerUid.trim() : "";
+        if (chatType == 0 && safeUid.isEmpty()) {
+            return false;
+        }
+        return flashPicKeys.contains(new FlashPicKey(chatType, safeUid, msgSeq));
+    }
+
+    public static void markFlashPic(int chatType, String peerUid, long msgSeq) {
+        if (msgSeq <= 0) return;
+        String safeUid = peerUid != null ? peerUid.trim() : "";
+        if (chatType == 0 && safeUid.isEmpty()) {
+            return;
+        }
+        flashPicKeys.add(new FlashPicKey(chatType, safeUid, msgSeq));
     }
 
     /**
-     * 工业级双重闪照精确判定，杜绝误杀普通照片
+     * 工业级双重闪照精确判定，引入会话域隔离复合主键，杜绝跨群误杀普通照片
      */
     public static boolean isFlashPic(Object msgRecord, long msgSeq) {
         if (!isEnabledRuntime()) return false;
-        if (msgSeq > 0 && flashPicMsgSeqs.contains(msgSeq)) {
+        if (msgRecord == null) {
+            return false;
+        }
+
+        int chatType = 0;
+        String peerUid = "";
+        try {
+            Field fChatType = findFieldInHierarchy(msgRecord.getClass(), "chatType");
+            if (fChatType != null) {
+                chatType = fChatType.getInt(msgRecord);
+            }
+        } catch (Exception e) {
+            AppLogger.d(TAG, "isFlashPic 读取chatType安全跳过: " + e.getMessage());
+        }
+        try {
+            Field fPeer = findFieldInHierarchy(msgRecord.getClass(), "peerUid");
+            if (fPeer != null) {
+                Object val = fPeer.get(msgRecord);
+                if (val != null) {
+                    peerUid = val.toString().trim();
+                }
+            }
+        } catch (Exception e) {
+            AppLogger.d(TAG, "isFlashPic 读取peerUid安全跳过: " + e.getMessage());
+        }
+
+        if (isFlashPic(chatType, peerUid, msgSeq)) {
             return true;
         }
-        if (msgRecord == null) return false;
+
+        boolean hasContext = (chatType != 0 || !peerUid.isEmpty());
 
         try {
             // 1. 检查 MsgRecord.subMsgType 是否为 8194 或 12288 (严格匹配 QAuxiliary / TCQT)
-            Field fSub = msgRecord.getClass().getDeclaredField("subMsgType");
-            fSub.setAccessible(true);
-            int sub = fSub.getInt(msgRecord);
-            if (sub == com.emoji.reactor.util.QQMsgConstants.FLASH_PIC_FLAG_MASK_1
-                    || sub == com.emoji.reactor.util.QQMsgConstants.FLASH_PIC_FLAG_MASK_2) {
-                if (msgSeq > 0) flashPicMsgSeqs.add(msgSeq);
-                return true;
+            Field fSub = findFieldInHierarchy(msgRecord.getClass(), "subMsgType");
+            if (fSub != null) {
+                int sub = fSub.getInt(msgRecord);
+                if (sub == com.emoji.reactor.util.QQMsgConstants.FLASH_PIC_FLAG_MASK_1
+                        || sub == com.emoji.reactor.util.QQMsgConstants.FLASH_PIC_FLAG_MASK_2) {
+                    if (msgSeq > 0 && hasContext) {
+                        markFlashPic(chatType, peerUid, msgSeq);
+                    }
+                    return true;
+                }
             }
         } catch (Exception e) {
             AppLogger.d(TAG, "isFlashPicMsgRecord 检查subMsgType安全跳过: " + e.getMessage());
@@ -109,12 +232,15 @@ public class FlashPicFeature extends BaseFeature {
                     if (elem == null) continue;
                     Object picElem = XposedHelpers.getObjectField(elem, "picElement");
                     if (picElem != null) {
-                        Field fFlash = picElem.getClass().getDeclaredField("isFlashPic");
-                        fFlash.setAccessible(true);
-                        Object val = fFlash.get(picElem);
-                        if (Boolean.TRUE.equals(val)) {
-                            if (msgSeq > 0) flashPicMsgSeqs.add(msgSeq);
-                            return true;
+                        Field fFlash = findFieldInHierarchy(picElem.getClass(), "isFlashPic");
+                        if (fFlash != null) {
+                            Object val = fFlash.get(picElem);
+                            if (Boolean.TRUE.equals(val)) {
+                                if (msgSeq > 0 && hasContext) {
+                                    markFlashPic(chatType, peerUid, msgSeq);
+                                }
+                                return true;
+                            }
                         }
                     }
                 }
@@ -157,7 +283,31 @@ public class FlashPicFeature extends BaseFeature {
                                     || subMsgType == com.emoji.reactor.util.QQMsgConstants.FLASH_PIC_FLAG_MASK_2) {
                                 try {
                                     long seq = XposedHelpers.getLongField(param.thisObject, "msgSeq");
-                                    if (seq > 0) flashPicMsgSeqs.add(seq);
+                                    int chatType = 0;
+                                    String peerUid = "";
+                                    try {
+                                        Field fChatType = findFieldInHierarchy(param.thisObject.getClass(), "chatType");
+                                        if (fChatType != null) {
+                                            chatType = fChatType.getInt(param.thisObject);
+                                        }
+                                    } catch (Exception e) {
+                                        AppLogger.d(TAG, "getSubMsgType 读取chatType安全跳过: " + e.getMessage());
+                                    }
+                                    try {
+                                        Field fPeer = findFieldInHierarchy(param.thisObject.getClass(), "peerUid");
+                                        if (fPeer != null) {
+                                            Object val = fPeer.get(param.thisObject);
+                                            if (val != null) {
+                                                peerUid = val.toString();
+                                            }
+                                        }
+                                    } catch (Exception e) {
+                                        AppLogger.d(TAG, "getSubMsgType 读取peerUid安全跳过: " + e.getMessage());
+                                    }
+                                    String safeUid = peerUid != null ? peerUid.trim() : "";
+                                    if (seq > 0 && (chatType != 0 || !safeUid.isEmpty())) {
+                                        markFlashPic(chatType, safeUid, seq);
+                                    }
                                 } catch (Exception e) {
                                     AppLogger.d(TAG, "getSubMsgType 读取msgSeq安全跳过: " + e.getMessage());
                                 }
@@ -291,17 +441,41 @@ public class FlashPicFeature extends BaseFeature {
                 AppLogger.d(TAG, "neutralizeMsgRecord 读取msgSeq安全跳过: " + e.getMessage());
             }
 
+            int chatType = 0;
+            String peerUid = "";
+            try {
+                Field fChatType = findFieldInHierarchy(msgRecord.getClass(), "chatType");
+                if (fChatType != null) {
+                    chatType = fChatType.getInt(msgRecord);
+                }
+            } catch (Exception e) {
+                AppLogger.d(TAG, "neutralizeMsgRecord 读取chatType安全跳过: " + e.getMessage());
+            }
+            try {
+                Field fPeer = findFieldInHierarchy(msgRecord.getClass(), "peerUid");
+                if (fPeer != null) {
+                    Object val = fPeer.get(msgRecord);
+                    if (val != null) {
+                        peerUid = val.toString();
+                    }
+                }
+            } catch (Exception e) {
+                AppLogger.d(TAG, "neutralizeMsgRecord 读取peerUid安全跳过: " + e.getMessage());
+            }
+
             boolean isRealFlash = false;
 
             // 1. 严格针对 8194 或 12288 清除 8192 掩码
             try {
-                Field subMsgTypeField = msgRecord.getClass().getDeclaredField("subMsgType");
-                subMsgTypeField.setAccessible(true);
-                int subMsgType = subMsgTypeField.getInt(msgRecord);
-                if (subMsgType == 8194 || subMsgType == 12288) {
-                    isRealFlash = true;
-                    subMsgTypeField.setInt(msgRecord, subMsgType & ~FLASH_PIC_MASK);
-                    AppLogger.i(TAG, "【成功破除闪照】已记录并清除 subMsgType 8192 掩码 (seq=" + seq + ")");
+                Field subMsgTypeField = findFieldInHierarchy(msgRecord.getClass(), "subMsgType");
+                if (subMsgTypeField != null) {
+                    int subMsgType = subMsgTypeField.getInt(msgRecord);
+                    if (subMsgType == com.emoji.reactor.util.QQMsgConstants.FLASH_PIC_FLAG_MASK_1
+                            || subMsgType == com.emoji.reactor.util.QQMsgConstants.FLASH_PIC_FLAG_MASK_2) {
+                        isRealFlash = true;
+                        subMsgTypeField.setInt(msgRecord, subMsgType & ~FLASH_PIC_MASK);
+                        AppLogger.i(TAG, "【成功破除闪照】已记录并清除 subMsgType 8192 掩码 (chatType=" + chatType + ", peerUid=" + peerUid + ", seq=" + seq + ")");
+                    }
                 }
             } catch (Exception e) {
                 AppLogger.d(TAG, "neutralizeMsgRecord 修改subMsgType安全跳过: " + e.getMessage());
@@ -315,13 +489,14 @@ public class FlashPicFeature extends BaseFeature {
                     try {
                         Object picElem = XposedHelpers.getObjectField(elem, "picElement");
                         if (picElem != null) {
-                            Field flashField = picElem.getClass().getDeclaredField("isFlashPic");
-                            flashField.setAccessible(true);
-                            Object current = flashField.get(picElem);
-                            if (Boolean.TRUE.equals(current)) {
-                                isRealFlash = true;
-                                flashField.set(picElem, Boolean.FALSE);
-                                AppLogger.i(TAG, "【成功破除闪照】已将图片 isFlashPic 覆写为正常 (seq=" + seq + ")");
+                            Field flashField = findFieldInHierarchy(picElem.getClass(), "isFlashPic");
+                            if (flashField != null) {
+                                Object current = flashField.get(picElem);
+                                if (Boolean.TRUE.equals(current)) {
+                                    isRealFlash = true;
+                                    flashField.set(picElem, Boolean.FALSE);
+                                    AppLogger.i(TAG, "【成功破除闪照】已将图片 isFlashPic 覆写为正常 (chatType=" + chatType + ", peerUid=" + peerUid + ", seq=" + seq + ")");
+                                }
                             }
                         }
                     } catch (Exception e) {
@@ -330,8 +505,9 @@ public class FlashPicFeature extends BaseFeature {
                 }
             }
 
-            if (isRealFlash && seq > 0) {
-                flashPicMsgSeqs.add(seq);
+            String safeUid = peerUid != null ? peerUid.trim() : "";
+            if (isRealFlash && seq > 0 && (chatType != 0 || !safeUid.isEmpty())) {
+                markFlashPic(chatType, safeUid, seq);
             }
         } catch (Exception e) {
             AppLogger.d(TAG, "neutralizeMsgRecord 总体流程安全跳过: " + e.getMessage());

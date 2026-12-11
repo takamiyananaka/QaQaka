@@ -6,6 +6,8 @@ import com.emoji.reactor.feature.impl.AntiRecallFeature;
 import com.emoji.reactor.feature.impl.BatchReactionFeature;
 import com.emoji.reactor.feature.impl.CustomAvatarFeature;
 import com.emoji.reactor.feature.impl.FlashPicFeature;
+import com.emoji.reactor.feature.impl.OnlineDocRepairFeature;
+import com.emoji.reactor.feature.impl.SendFaceFeature;
 import com.emoji.reactor.hook.RemoteConfigHelper;
 import com.emoji.reactor.util.AppLogger;
 
@@ -28,6 +30,8 @@ public class FeatureManager {
         features.add(new FlashPicFeature());
         features.add(new AntiRecallFeature());
         features.add(new CustomAvatarFeature());
+        features.add(new OnlineDocRepairFeature());
+        features.add(new SendFaceFeature());
     }
 
     public static List<BaseFeature> getAllFeatures() {

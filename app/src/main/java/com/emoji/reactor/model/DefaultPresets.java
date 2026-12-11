@@ -54,6 +54,39 @@ public class DefaultPresets {
     private static volatile List<EmojiItem> cachedEmojis;
     private static volatile Map<Integer, String> emojiCharMap;
 
+    /**
+     * [名称修复] QQ 经典小黄脸 ID → 官方名称通用对照表（0~104 段，腾讯官方 DEFAULT2 资源配套命名，多源交叉一致）。
+     * 其中部分经典表情在 QQNT 新版面板已下架（如 17/40/44/45/47/48/51/52/58/62/65/68/70-73/80/82-84/87/88/90-95），
+     * 不在底库 drawable 与面板清单 sys_emoji_config.json 中，但仍是合法 QQ 表情（旧端可发送，QQ 会落盘资源）。
+     * 文件驱动同步时用于给这类"底库外经典表情"补全真实名称。此为协议层公开常识数据（与底库图片资产同性质），非动态业务数据。
+     */
+    public static final Map<Integer, String> CLASSIC_FACE_NAME_MAP;
+    static {
+        Map<Integer, String> m = new java.util.LinkedHashMap<>();
+        m.put(0, "微笑"); m.put(1, "撇嘴"); m.put(2, "色"); m.put(3, "发呆"); m.put(4, "得意");
+        m.put(5, "流泪"); m.put(6, "害羞"); m.put(7, "闭嘴"); m.put(8, "睡"); m.put(9, "大哭");
+        m.put(10, "尴尬"); m.put(11, "发怒"); m.put(12, "调皮"); m.put(13, "呲牙"); m.put(14, "惊讶");
+        m.put(15, "难过"); m.put(16, "酷"); m.put(17, "冷汗"); m.put(18, "抓狂"); m.put(19, "吐");
+        m.put(20, "偷笑"); m.put(21, "可爱"); m.put(22, "白眼"); m.put(23, "傲慢"); m.put(24, "饥饿");
+        m.put(25, "困"); m.put(26, "惊恐"); m.put(27, "流汗"); m.put(28, "憨笑"); m.put(29, "大兵");
+        m.put(30, "奋斗"); m.put(31, "咒骂"); m.put(32, "疑问"); m.put(33, "嘘"); m.put(34, "晕");
+        m.put(35, "折磨"); m.put(36, "衰"); m.put(37, "骷髅"); m.put(38, "敲打"); m.put(39, "再见");
+        m.put(40, "擦汗"); m.put(41, "抠鼻"); m.put(42, "鼓掌"); m.put(43, "糗大了"); m.put(44, "坏笑");
+        m.put(45, "左哼哼"); m.put(46, "右哼哼"); m.put(47, "哈欠"); m.put(48, "鄙视"); m.put(49, "委屈");
+        m.put(50, "快哭了"); m.put(51, "阴险"); m.put(52, "亲亲"); m.put(53, "吓"); m.put(54, "可怜");
+        m.put(55, "菜刀"); m.put(56, "西瓜"); m.put(57, "啤酒"); m.put(58, "篮球"); m.put(59, "乒乓");
+        m.put(60, "咖啡"); m.put(61, "饭"); m.put(62, "猪头"); m.put(63, "玫瑰"); m.put(64, "凋谢");
+        m.put(65, "示爱"); m.put(66, "爱心"); m.put(67, "心碎"); m.put(68, "蛋糕"); m.put(69, "闪电");
+        m.put(70, "炸弹"); m.put(71, "刀"); m.put(72, "足球"); m.put(73, "瓢虫"); m.put(74, "便便");
+        m.put(75, "月亮"); m.put(76, "太阳"); m.put(77, "礼物"); m.put(78, "拥抱"); m.put(79, "强");
+        m.put(80, "弱"); m.put(81, "握手"); m.put(82, "胜利"); m.put(83, "抱拳"); m.put(84, "勾引");
+        m.put(85, "拳头"); m.put(86, "差劲"); m.put(87, "爱你"); m.put(88, "NO"); m.put(89, "OK");
+        m.put(90, "爱情"); m.put(91, "飞吻"); m.put(92, "跳跳"); m.put(93, "发抖"); m.put(94, "怄火");
+        m.put(95, "转圈"); m.put(96, "磕头"); m.put(97, "回头"); m.put(98, "跳绳"); m.put(99, "挥手");
+        m.put(100, "激动"); m.put(101, "街舞"); m.put(102, "献吻"); m.put(103, "左太极"); m.put(104, "右太极");
+        CLASSIC_FACE_NAME_MAP = java.util.Collections.unmodifiableMap(m);
+    }
+
     public static int getEmojiDrawableRes(Context context, int faceId) {
         if (context == null || isEmoji(faceId)) return 0;
         try {
