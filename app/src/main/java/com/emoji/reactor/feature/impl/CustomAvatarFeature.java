@@ -689,8 +689,6 @@ public class CustomAvatarFeature extends BaseFeature {
 
         if (peerUin > 10000L) return String.valueOf(peerUin);
         if (peerUid != null && isValidId(peerUid)) return peerUid;
-        if (senderUin > 10000L) return String.valueOf(senderUin);
-        if (senderUid != null && isValidId(senderUid)) return senderUid;
         return null;
     }
 
@@ -945,22 +943,51 @@ public class CustomAvatarFeature extends BaseFeature {
     /**
      * 核心辅助：为头像宿主容器设置自定义头像 ([P1-02] 彻底废除滚动生命周期内的 addView/removeView，保障 120Hz)
      */
+    private static boolean hasCustomAvatarTagRecursively(View root) {
+        if (root == null) return false;
+        if (root.getTag(ID_CUSTOM_AVATAR_TAG) != null
+                || root.getTag(com.emoji.reactor.util.QQConstants.ID_CUSTOM_AVATAR_TAG) != null) {
+            return true;
+        }
+        if (root instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) root;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (hasCustomAvatarTagRecursively(vg.getChildAt(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void clearCustomAvatarViewsRecursively(View v) {
+        if (v == null) return;
+        boolean hadTag = v.getTag(ID_CUSTOM_AVATAR_TAG) != null
+                || v.getTag(com.emoji.reactor.util.QQConstants.ID_CUSTOM_AVATAR_TAG) != null;
+        if (hadTag) {
+            v.setTag(ID_CUSTOM_AVATAR_TAG, null);
+            v.setTag(com.emoji.reactor.util.QQConstants.ID_CUSTOM_AVATAR_TAG, null);
+            if (v instanceof ImageView) {
+                ((ImageView) v).setImageDrawable(null);
+            }
+            v.postInvalidate();
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                clearCustomAvatarViewsRecursively(vg.getChildAt(i));
+            }
+        }
+    }
+
     private static void applyOverlayToContainer(ViewGroup vg, String targetId, Bitmap circleBm) {
         if (vg == null) return;
 
         if (targetId == null || circleBm == null) {
-            // 未命中受控目标或一键复原，彻底清除状态Tag并定向清空残留位图 ([P1-01])
-            vg.setTag(ID_CUSTOM_AVATAR_TAG, null);
-            clearTagRecursively(vg, ID_CUSTOM_AVATAR_TAG);
-            clearTagRecursively(vg, com.emoji.reactor.util.QQConstants.ID_CUSTOM_AVATAR_TAG);
-
-            for (ImageView iv : findAllImageViews(vg)) {
-                if (iv.getTag(ID_CUSTOM_AVATAR_TAG) != null) {
-                    iv.setTag(ID_CUSTOM_AVATAR_TAG, null);
-                    iv.setImageDrawable(null);
-                }
+            // 未命中受控目标或一键复原，先检查并定向清空残留位图与状态Tag，再触发重绘 ([P1-01])
+            if (hasCustomAvatarTagRecursively(vg)) {
+                clearCustomAvatarViewsRecursively(vg);
             }
-            vg.postInvalidate();
             return;
         }
 
@@ -1817,18 +1844,16 @@ public class CustomAvatarFeature extends BaseFeature {
                         if (targetObj == null) return;
 
                         View targetView = extractTargetViewFromBindTarget(targetObj);
-                        String targetId = null;
-                        if (targetView != null) {
+                        // 优先从本次绑定的 ViewBindTarget 载荷提取真实目标 ID，防止复用视图残留旧 Tag 误覆写
+                        String targetId = extractRawIdFromObject(targetObj);
+                        if (targetId == null && targetView != null) {
+                            targetId = extractRawIdFromObject(targetView);
+                        }
+                        if (targetId == null && targetView != null) {
                             Object tag = targetView.getTag(ID_CUSTOM_AVATAR_TAG);
                             if (tag instanceof String) {
                                 targetId = (String) tag;
                             }
-                        }
-                        if (targetId == null) {
-                            targetId = extractRawIdFromObject(targetObj);
-                        }
-                        if (targetId == null && targetView != null) {
-                            targetId = extractRawIdFromObject(targetView);
                         }
 
                         if (targetId == null) return;
@@ -1852,6 +1877,9 @@ public class CustomAvatarFeature extends BaseFeature {
                                 }
                                 AppLogger.i(TAG, "【ViewBindTarget 成功拦截并替换为自定义头像】targetId=" + targetId);
                             }
+                        } else if (targetView != null && hasCustomAvatarTagRecursively(targetView)) {
+                            // 复用给未配置自定义头像的目标时清理残留 Tag，放行本次官方 Drawable 正常渲染
+                            clearCustomAvatarViewsRecursively(targetView);
                         }
                     }
                 };
@@ -2076,15 +2104,11 @@ public class CustomAvatarFeature extends BaseFeature {
                                     }
                                 }
                             } else {
-                                // 仅当此容器此前贴了受控头像且当前明确换成其他未受控用户时，才清理旧覆盖层
+                                // 仅当此容器或子节点此前贴了受控头像且当前明确换成其他未受控用户时，才清理旧覆盖层
                                 Object currentTag = targetView.getTag(ID_CUSTOM_AVATAR_TAG);
-                                if (currentTag != null && !currentTag.equals(rawId)) {
-                                    targetView.setTag(ID_CUSTOM_AVATAR_TAG, null);
-                                    if (targetView instanceof ViewGroup) {
-                                        applyOverlayToContainer((ViewGroup) targetView, null, null);
-                                    } else if (targetView instanceof ImageView) {
-                                        ((ImageView) targetView).setImageBitmap(null);
-                                    }
+                                if ((currentTag != null && !currentTag.equals(rawId))
+                                        || (currentTag == null && hasCustomAvatarTagRecursively(targetView))) {
+                                    clearCustomAvatarViewsRecursively(targetView);
                                 }
                             }
                         }
@@ -2137,6 +2161,8 @@ public class CustomAvatarFeature extends BaseFeature {
                             } else {
                                 clearAvatarFromRowView(itemView);
                             }
+                        } else {
+                            clearAvatarFromRowView(itemView);
                         }
                     }
                 };
@@ -2209,19 +2235,11 @@ public class CustomAvatarFeature extends BaseFeature {
                                                 AppLogger.i(TAG, "【ChatsListAdapter.onBindViewHolder 头像绑定成功】ID=" + rawId);
                                             }
                                         } else {
-                                            for (View container : findAllAvatarContainers((ViewGroup) row)) {
-                                                if (container instanceof ViewGroup) {
-                                                    applyOverlayToContainer((ViewGroup) container, null, null);
-                                                }
-                                            }
+                                            clearAvatarFromRowView(row);
                                         }
                                     } else {
                                         // 视图复用清理：若当前项无关联 ID，清除可能遗留的旧覆盖层
-                                        for (View container : findAllAvatarContainers((ViewGroup) row)) {
-                                            if (container instanceof ViewGroup) {
-                                                applyOverlayToContainer((ViewGroup) container, null, null);
-                                            }
-                                        }
+                                        clearAvatarFromRowView(row);
                                     }
                                 }
                             }
@@ -3041,36 +3059,11 @@ public class CustomAvatarFeature extends BaseFeature {
 
     private static void clearAvatarFromRowView(View row) {
         if (row == null) return;
-        // 关键性能优化：若当前条目从未绑定过自定义头像，O(1) 瞬时短路跳过，彻底避免滚动时全量 View 树递归！
-        if (row.getTag(ID_CUSTOM_AVATAR_TAG) == null) {
+        // 关键性能优化：若整棵子树从未绑定过自定义头像，无分配短路跳过，避免无效重绘
+        if (!hasCustomAvatarTagRecursively(row)) {
             return;
         }
-        row.setTag(ID_CUSTOM_AVATAR_TAG, null);
-        clearTagRecursively(row, ID_CUSTOM_AVATAR_TAG);
-        clearTagRecursively(row, com.emoji.reactor.util.QQConstants.ID_CUSTOM_AVATAR_TAG);
-
-        for (View v : findAllViews(row)) {
-            String clsName = v.getClass().getName();
-            if (clsName.contains("QQProAvatarView") || clsName.contains("VasAvatar") || clsName.contains("AvatarLayout")
-                    || clsName.contains("RecentAvatar") || clsName.contains("AsyncImageView") || clsName.contains("FeedProAvatar")
-                    || clsName.contains("QzoneAvatar") || clsName.contains("AvatarView") || clsName.contains("UserAvatar")) {
-                if (v instanceof ViewGroup) {
-                    applyOverlayToContainer((ViewGroup) v, null, null);
-                } else if (v instanceof ImageView) {
-                    v.setTag(ID_CUSTOM_AVATAR_TAG, null);
-                    ((ImageView) v).setImageDrawable(null);
-                } else {
-                    v.setTag(ID_CUSTOM_AVATAR_TAG, null);
-                    v.postInvalidate();
-                }
-            } else if (v instanceof ImageView) {
-                // [P1-01 定向清空复用残留] 仅当目标 ImageView 带有历史受控 Tag 时才清空 Drawable，普通好友绝不抹白防闪烁
-                if (v.getTag(ID_CUSTOM_AVATAR_TAG) != null) {
-                    v.setTag(ID_CUSTOM_AVATAR_TAG, null);
-                    ((ImageView) v).setImageDrawable(null);
-                }
-            }
-        }
+        clearCustomAvatarViewsRecursively(row);
     }
 
     private void hookRecyclerView(ClassLoader cl) {
