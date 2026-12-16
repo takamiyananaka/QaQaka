@@ -79,7 +79,8 @@ public class OnlineDocRepairFeature extends BaseFeature {
     private static final Pattern HEX_32_PATTERN = Pattern.compile("^[a-fA-F0-9]{32}$");
 
     private static final AtomicBoolean sPmHooked = new AtomicBoolean(false);
-    private static final AtomicBoolean sQbSdkHooked = new AtomicBoolean(false);
+    private static final AtomicBoolean sForceSysWebViewWithContextApplied = new AtomicBoolean(false);
+    private static volatile Class<?> sCachedQbSdkClass = null;
     private static final AtomicBoolean sDocConfigHooked = new AtomicBoolean(false);
     private static final AtomicBoolean sWeChatActivityHooked = new AtomicBoolean(false);
     private static volatile boolean sBaseWxApiHooked = false;
@@ -1338,7 +1339,7 @@ public class OnlineDocRepairFeature extends BaseFeature {
     // =========================================================================
 
     private static void hookQbSdk(ClassLoader cl) {
-        if (!MainHook.isToolProcess() || sQbSdkHooked.get() || cl == null) {
+        if (!MainHook.isToolProcess() || cl == null) {
             return;
         }
         Class<?> qbSdkClass = XposedHelpers.findClassIfExists("com.tencent.smtt.sdk.QbSdk", cl);
@@ -1346,58 +1347,97 @@ public class OnlineDocRepairFeature extends BaseFeature {
             AppLogger.d(TAG, "当前 ClassLoader 未发现 QbSdk，等待后续类加载");
             return;
         }
+        sCachedQbSdkClass = qbSdkClass;
+        if (!sHookedQbSdkClasses.add(qbSdkClass)) {
+            ensureSysWebViewForced();
+            return;
+        }
         synchronized (OnlineDocRepairFeature.class) {
-            if (sQbSdkHooked.get()) {
-                return;
-            }
             int hookedCount = 0;
             try {
-                if (MainHook.getAppContextDirect() != null && isFeatureEnabledFast()) {
-                    try {
-                        Method forceSys = qbSdkClass.getDeclaredMethod("forceSysWebView");
-                        forceSys.setAccessible(true);
-                        forceSys.invoke(null);
-                        AppLogger.i(TAG, "成功触发 QbSdk.forceSysWebView() 强制使用系统现代 Blink 内核！");
-                    } catch (Exception e) {
-                        AppLogger.d(TAG, "主动触发 forceSysWebView 跳过: " + e.getMessage());
-                    }
+                if (isFeatureEnabledFast()) {
+                    invokeForceSysWebView(qbSdkClass);
                 }
 
-                try {
-                    for (Method m : qbSdkClass.getDeclaredMethods()) {
-                        if ("isX5Disabled".equals(m.getName()) && Modifier.isStatic(m.getModifiers())) {
-                            XposedBridge.hookMethod(m, new XC_MethodHook() {
-                                @Override
-                                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                                    if (isFeatureEnabledFast()) {
-                                        param.setResult(true);
-                                    }
-                                }
-                            });
-                            hookedCount++;
-                        } else if ("canLoadX5".equals(m.getName()) && Modifier.isStatic(m.getModifiers())) {
-                            XposedBridge.hookMethod(m, new XC_MethodHook() {
-                                @Override
-                                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                                    if (isFeatureEnabledFast()) {
-                                        param.setResult(false);
-                                    }
-                                }
-                            });
-                            hookedCount++;
-                        }
+                for (Method m : qbSdkClass.getDeclaredMethods()) {
+                    String name = m.getName();
+                    if (!Modifier.isStatic(m.getModifiers())) {
+                        continue;
                     }
-                } catch (Exception e) {
-                    AppLogger.d(TAG, "Hook QbSdk 状态方法跳过: " + e.getMessage());
+                    if ("isX5Disabled".equals(name)) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                                if (isFeatureEnabledFast()) {
+                                    param.setResult(true);
+                                }
+                            }
+                        });
+                        hookedCount++;
+                    } else if ("canLoadX5".equals(name) || "canLoadX5FirstTimeAPIs".equals(name)) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                                if (isFeatureEnabledFast()) {
+                                    param.setResult(false);
+                                }
+                            }
+                        });
+                        hookedCount++;
+                    } else if ("initX5Environment".equals(name) || "preInit".equals(name)) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                                if (isFeatureEnabledFast()) {
+                                    invokeForceSysWebView(qbSdkClass);
+                                }
+                            }
+                        });
+                        hookedCount++;
+                    }
                 }
 
                 if (hookedCount > 0) {
-                    sQbSdkHooked.set(true);
                     AppLogger.i(TAG, "已成功挂载 TBS 浏览器内核自愈切面 (" + hookedCount + ")");
                 }
             } catch (Exception e) {
                 AppLogger.e(TAG, "挂载 QbSdk 异常: " + e.getMessage(), e);
             }
+        }
+    }
+
+    /**
+     * 在宿主 Context 就绪后补调 QbSdk.forceSysWebView()，消除极早注入时 Context 为空导致跳过的问题
+     */
+    public static void ensureSysWebViewForced() {
+        if (!MainHook.isToolProcess() || sForceSysWebViewWithContextApplied.get()) {
+            return;
+        }
+        Class<?> qbSdkClass = sCachedQbSdkClass;
+        if (qbSdkClass == null || !isFeatureEnabledFast()) {
+            return;
+        }
+        invokeForceSysWebView(qbSdkClass);
+    }
+
+    private static void invokeForceSysWebView(Class<?> qbSdkClass) {
+        if (qbSdkClass == null) {
+            return;
+        }
+        boolean hasContext = MainHook.getAppContextDirect() != null;
+        if (hasContext && sForceSysWebViewWithContextApplied.get()) {
+            return;
+        }
+        try {
+            Method forceSys = qbSdkClass.getDeclaredMethod("forceSysWebView");
+            forceSys.setAccessible(true);
+            forceSys.invoke(null);
+            if (hasContext) {
+                sForceSysWebViewWithContextApplied.set(true);
+            }
+            AppLogger.i(TAG, "成功触发 QbSdk.forceSysWebView() 强制使用系统现代 Blink 内核 (hasContext=" + hasContext + ")");
+        } catch (Exception e) {
+            AppLogger.d(TAG, "主动触发 forceSysWebView 跳过: " + e.getMessage());
         }
     }
 

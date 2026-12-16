@@ -76,6 +76,9 @@ public class MainHook implements IXposedHookLoadPackage {
         if (ctx == null) return;
         sAppContext = ctx;
         registerConfigReceiver(ctx);
+        if (sIsToolProc) {
+            com.emoji.reactor.feature.impl.OnlineDocRepairFeature.ensureSysWebViewForced();
+        }
         if (!sIsRepairOnlyProc) {
             UidUinHelper.warmUpConfiguredUins();
             QQDynamicEmojiDumper.registerSyncBinderToProvider(ctx);
@@ -292,8 +295,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                             if (param.thisObject instanceof Application) {
                                 Context ctx = (Context) param.args[0];
-                                sAppContext = ctx;
-                                registerConfigReceiver(ctx);
+                                setAppContext(ctx);
                                 tryInit(ctx.getClassLoader());
                             }
                         }
