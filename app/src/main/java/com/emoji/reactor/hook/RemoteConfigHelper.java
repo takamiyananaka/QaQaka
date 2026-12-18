@@ -53,6 +53,7 @@ public class RemoteConfigHelper {
     private static volatile String memoryCustomIconBase64 = null;
     private static final Map<String, Boolean> memoryFeatureMap = new java.util.concurrent.ConcurrentHashMap<>();
     private static final Map<String, String> memoryCustomAvatarMap = new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile java.util.Set<String> sCachedConfiguredUins = null;
     private static final Map<String, String> sUidToUinMap = new java.util.concurrent.ConcurrentHashMap<>();
     // [P0-2 修复] 按需 Provider 拉取的去重集合：本会话已尝试拉取的 uin，避免渲染热路径反复 IPC
     private static final java.util.Set<String> sProviderFetchedUins =
@@ -70,6 +71,7 @@ public class RemoteConfigHelper {
         memoryCustomIconBase64 = null;
         memoryFeatureMap.clear();
         memoryCustomAvatarMap.clear();
+        sCachedConfiguredUins = null;
         sUidToUinMap.clear();
         sProviderFetchedUins.clear();
         sAvatarsConfigLoaded = false;
@@ -208,8 +210,9 @@ public class RemoteConfigHelper {
         String targetUin = (mappedId != null && !mappedId.isEmpty()) ? mappedId : id;
 
         // 4. 严格受控过滤：白名单受控判定扩展为双向容错，保护正常好友与群友
-        boolean isConfigured = getAllConfiguredUins().contains(targetUin)
-                || getAllConfiguredUins().contains(id)
+        java.util.Set<String> configuredUins = getAllConfiguredUins();
+        boolean isConfigured = configuredUins.contains(targetUin)
+                || configuredUins.contains(id)
                 || memoryCustomAvatarMap.containsKey(targetUin)
                 || memoryCustomAvatarMap.containsKey(id);
         if (!isConfigured) {
@@ -493,6 +496,7 @@ public class RemoteConfigHelper {
         String path = memoryCustomAvatarMap.get(uin);
         if (path != null) {
             memoryCustomAvatarMap.put(uid, path);
+            sCachedConfiguredUins = null;
         }
     }
 
@@ -505,13 +509,19 @@ public class RemoteConfigHelper {
                 }
             }
         }
+        java.util.Set<String> cached = sCachedConfiguredUins;
+        if (cached != null) {
+            return cached;
+        }
         java.util.Set<String> set = new java.util.HashSet<>();
         for (String k : memoryCustomAvatarMap.keySet()) {
             if (k != null && !k.isEmpty() && !isNtUid(k)) {
                 set.add(k);
             }
         }
-        return set;
+        java.util.Set<String> unmodifiable = Collections.unmodifiableSet(set);
+        sCachedConfiguredUins = unmodifiable;
+        return unmodifiable;
     }
 
     public static java.util.Set<String> getAllCustomAvatarUins() {
@@ -1018,6 +1028,7 @@ public class RemoteConfigHelper {
                     memoryCustomAvatarMap.remove(cachedKey);
                 }
             }
+            sCachedConfiguredUins = null;
 
             sAvatarsConfigLoaded = true;
             UidUinHelper.warmUpConfiguredUins();

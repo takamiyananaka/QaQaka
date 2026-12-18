@@ -63,6 +63,16 @@ public class EditGroupActivity extends AppCompatActivity {
 
     private ContentObserver dynamicFaceObserver;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private static final java.util.concurrent.ThreadPoolExecutor SYNC_EXECUTOR =
+            new java.util.concurrent.ThreadPoolExecutor(
+                    1, 1, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(4),
+                    r -> {
+                        Thread t = new Thread(r, "EditGroup-FaceSync");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
 
     private EmojiPickerAdapter currentPickerAdapter;
     private MaterialButton currentBtnTabSysface;
@@ -242,26 +252,34 @@ public class EditGroupActivity extends AppCompatActivity {
     }
 
     private void triggerEmojiSync() {
-        // [共享目录导入] 模块 App 进程死亡期间，QQ 经共享 media 目录落盘的表情在此导入。
-        // QQ 必可写自身 media 目录，模块 App 具备 MANAGE_EXTERNAL_STORAGE 必可读，彻底解耦两进程生死。
-        int importedFaces = importFacesFromQqMedia();
-        if (importedFaces > 0) {
-            Toast.makeText(this, "已从 QQ 共享目录导入 " + importedFaces + " 个新表情", Toast.LENGTH_SHORT).show();
-        }
-        // [UI 即时刷新] 同步按钮位于已打开的表情选择器对话框内：无论新导入还是名称更新，
-        // 点同步即刷新当前对话框的小黄脸 Tab 文字与列表（复用 Tab 点击刷新逻辑）。
-        HybridEmojiRepository.invalidateCache();
-        if (currentBtnTabSysface != null && currentPickerAdapter != null) {
-            isSysfaceTabActive = true;
-            HybridEmojiRepository.loadMergedSysfacesAsync(this, sysfaces -> {
-                if (currentBtnTabSysface != null && sysfaces != null) {
-                    currentBtnTabSysface.setText("QQ小黄脸 (" + sysfaces.size() + ")");
+        // [共享目录导入] 模块 App 进程死亡期间，QQ 经共享 media 目录落盘的表情在此异步导入，避免阻塞 UI 主线程。
+        SYNC_EXECUTOR.execute(() -> {
+            int[] counts = importFacesFromQqMedia();
+            int importedFaces = counts[0];
+            int renamedFaces = counts[1];
+            uiHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (importedFaces > 0) {
+                    Toast.makeText(this, "已从 QQ 共享目录导入 " + importedFaces + " 个新表情", Toast.LENGTH_SHORT).show();
                 }
-                if (currentPickerAdapter != null && sysfaces != null) {
-                    currentPickerAdapter.switchList(sysfaces);
+                if (renamedFaces > 0) {
+                    Toast.makeText(this, "已为 " + renamedFaces + " 个表情补全官方名称", Toast.LENGTH_SHORT).show();
+                }
+                HybridEmojiRepository.invalidateCache();
+                if (currentBtnTabSysface != null && currentPickerAdapter != null) {
+                    isSysfaceTabActive = true;
+                    HybridEmojiRepository.loadMergedSysfacesAsync(this, sysfaces -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (currentBtnTabSysface != null && sysfaces != null) {
+                            currentBtnTabSysface.setText("QQ小黄脸 (" + sysfaces.size() + ")");
+                        }
+                        if (currentPickerAdapter != null && sysfaces != null) {
+                            currentPickerAdapter.switchList(sysfaces);
+                        }
+                    });
                 }
             });
-        }
+        });
 
         // [同步通道修复] 合法跨进程通信模型：
         // 通道 1：基于已注册的原生 IBinder 的跨进程 RPC 调用 (0 广播，0 延迟，免疫后台冻结)
@@ -335,12 +353,13 @@ public class EditGroupActivity extends AppCompatActivity {
      * 2. 元数据经 LibraryStore.applyFromSharedMedia 入统一表情库（新增 + 存量占位名升级为真名）
      * 返回本次新导入的表情数量。
      */
-    private int importFacesFromQqMedia() {
+    private int[] importFacesFromQqMedia() {
         int imported = 0;
+        int[] renamedOut = new int[1];
         try {
             File qqFacesDir = com.emoji.reactor.util.StoragePaths.getQqMediaFacesDir();
             File metaFile = new File(qqFacesDir, "faces_meta.json");
-            if (!metaFile.exists() || metaFile.length() <= 0) return 0;
+            if (!metaFile.exists() || metaFile.length() <= 0) return new int[]{0, 0};
             byte[] buf = new byte[(int) metaFile.length()];
             try (java.io.FileInputStream fis = new java.io.FileInputStream(metaFile)) {
                 int off = 0, r;
@@ -368,15 +387,11 @@ public class EditGroupActivity extends AppCompatActivity {
                 }
             }
             // 元数据入库（新增 + 占位名升级）
-            int[] renamedOut = new int[1];
             imported = LibraryStore.applyFromSharedMedia(this, arr, renamedOut);
-            if (renamedOut[0] > 0) {
-                Toast.makeText(this, "已为 " + renamedOut[0] + " 个表情补全官方名称", Toast.LENGTH_SHORT).show();
-            }
-        } catch (Throwable t) {
-            com.emoji.reactor.util.AppLogger.d("EditGroupActivity", "importFacesFromQqMedia 安全跳过: " + t.getMessage());
+        } catch (Exception e) {
+            com.emoji.reactor.util.AppLogger.d("EditGroupActivity", "importFacesFromQqMedia 安全跳过: " + e.getMessage());
         }
-        return imported;
+        return new int[]{imported, renamedOut[0]};
     }
 
     private void saveAndExit() {
