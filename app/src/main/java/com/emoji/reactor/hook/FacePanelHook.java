@@ -58,6 +58,26 @@ public class FacePanelHook {
 
     private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
 
+    /** 图标解码有界线程池（避免滑动 GridView 时无界 new Thread 引发线程风暴） */
+    private static final java.util.concurrent.ThreadPoolExecutor ICON_EXECUTOR =
+            new java.util.concurrent.ThreadPoolExecutor(
+                    2, 3, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(128),
+                    new java.util.concurrent.ThreadFactory() {
+                        private final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger(1);
+                        @Override
+                        public Thread newThread(Runnable r) {
+                            Thread t = new Thread(r, "FacePanel-Icon-" + seq.getAndIncrement());
+                            t.setDaemon(true);
+                            return t;
+                        }
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+
+    /** 已加载的表情图标内存缓存，命中时零异步切换 */
+    private static final android.util.LruCache<Integer, Bitmap> sFaceBitmapCache =
+            new android.util.LruCache<>(128);
+
     public static void init(ClassLoader cl) {
         if (cl == null) return;
         hookTopActivityTracker();
@@ -528,17 +548,17 @@ public class FacePanelHook {
 
         // 异步解码图标文件 (避免主线程 IO)
         final ImageView ivRef = iv;
-        new Thread(() -> {
+        ICON_EXECUTOR.execute(() -> {
             Bitmap bm = android.graphics.BitmapFactory.decodeFile(iconFile.getAbsolutePath());
             if (bm == null) return;
             MAIN.post(() -> {
                 try {
                     ivRef.setImageBitmap(bm);
-                } catch (Throwable ignored) {
+                } catch (Exception ignored) {
                     AppLogger.logOnce(TAG, "probe", ignored);
                 }
             });
-        }, "FaceBall-Icon").start();
+        });
 
         return container;
     }
@@ -935,14 +955,22 @@ public class FacePanelHook {
             iv.setImageDrawable(null);
             iv.setTag(faceId);
 
+            // 优先命中内存缓存，零线程切换
+            Bitmap cachedBm = sFaceBitmapCache.get(faceId);
+            if (cachedBm != null && !cachedBm.isRecycled()) {
+                iv.setImageDrawable(new BitmapDrawable(ctx.getResources(), cachedBm));
+                tv.setText("");
+                return cell;
+            }
+
             // 异步加载表情图标: 通道1 落盘 PNG 直读 → 通道2 QQ 进程内官方资源反射
             final ImageView ivRef = iv;
             final TextView tvRef = tv;
-            final String nameRef = name;
-            new Thread(() -> {
+            ICON_EXECUTOR.execute(() -> {
                 Drawable d = null;
                 Bitmap bm = FaceMetaStore.loadFaceBitmap(faceId);
                 if (bm != null) {
+                    sFaceBitmapCache.put(faceId, bm);
                     d = new BitmapDrawable(ctx.getResources(), bm);
                 } else {
                     d = QQFaceIconLoader.loadFaceDrawable(faceId);
@@ -951,15 +979,15 @@ public class FacePanelHook {
                 if (result == null) return;
                 MAIN.post(() -> {
                     try {
-                        if (ivRef.getTag() != null && (Integer) ivRef.getTag() == faceId) {
+                        if (ivRef.getTag() instanceof Integer && (Integer) ivRef.getTag() == faceId) {
                             ivRef.setImageDrawable(result);
                             tvRef.setText("");
                         }
-                    } catch (Throwable ignored) {
+                    } catch (Exception ignored) {
                         AppLogger.logOnce(TAG, "probe", ignored);
                     }
                 });
-            }, "FacePanel-Icon-" + faceId).start();
+            });
 
             return cell;
         }

@@ -7,6 +7,7 @@ import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Shader;
+import android.util.LruCache;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -18,6 +19,7 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import com.emoji.reactor.R;
 import com.emoji.reactor.model.CustomAvatarItem;
+import com.emoji.reactor.util.BitmapCacheManager;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.switchmaterial.SwitchMaterial;
 
@@ -32,6 +34,9 @@ public class CustomAvatarAdapter extends RecyclerView.Adapter<CustomAvatarAdapte
         void onRestoreAvatar(CustomAvatarItem item);
         void onToggleAvatar(CustomAvatarItem item, boolean isChecked);
     }
+
+    private static final int PREVIEW_SIZE_PX = 128;
+    private static final LruCache<String, Bitmap> sCirclePreviewCache = new LruCache<>(32);
 
     private final List<CustomAvatarItem> items = new ArrayList<>();
     private OnAvatarActionListener listener;
@@ -62,13 +67,23 @@ public class CustomAvatarAdapter extends RecyclerView.Adapter<CustomAvatarAdapte
         holder.switchEnable.setOnCheckedChangeListener(null);
         holder.switchEnable.setChecked(item.isEnabled());
 
-        // 加载并渲染圆形头像预览
+        // 加载并渲染圆形头像预览（带下采样与 LRU 缓存，防止主线程大图解码 OOM/掉帧）
         if (item.getImagePath() != null && !item.getImagePath().isEmpty()) {
             File f = new File(item.getImagePath());
             if (f.exists() && f.length() > 0) {
-                Bitmap bm = BitmapFactory.decodeFile(f.getAbsolutePath());
-                if (bm != null) {
-                    holder.ivPreview.setImageBitmap(createCircleBitmap(bm));
+                String cacheKey = f.getAbsolutePath() + "_" + f.lastModified();
+                Bitmap circleBm = sCirclePreviewCache.get(cacheKey);
+                if (circleBm == null || circleBm.isRecycled()) {
+                    Bitmap bm = BitmapCacheManager.loadBitmap(f.getAbsolutePath(), PREVIEW_SIZE_PX, PREVIEW_SIZE_PX);
+                    if (bm != null) {
+                        circleBm = createCircleBitmap(bm);
+                        if (circleBm != null) {
+                            sCirclePreviewCache.put(cacheKey, circleBm);
+                        }
+                    }
+                }
+                if (circleBm != null) {
+                    holder.ivPreview.setImageBitmap(circleBm);
                 } else {
                     holder.ivPreview.setImageResource(R.mipmap.ic_launcher_round);
                 }

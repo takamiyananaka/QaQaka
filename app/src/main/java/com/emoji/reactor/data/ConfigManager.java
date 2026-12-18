@@ -243,12 +243,8 @@ public class ConfigManager {
                     File qqAvatarF = StoragePaths.getQqAvatarFile(aItem.getUin());
                     if (!aItem.getImagePath().isEmpty()) {
                         File srcF = new File(aItem.getImagePath());
-                        if (srcF.exists()) {
-                            Bitmap bm = BitmapFactory.decodeFile(srcF.getAbsolutePath());
-                            if (bm != null) {
-                                saveBitmapToFile(bm, qqAvatarF);
-                                qqAvatarF.setLastModified(aItem.getLastModified());
-                            }
+                        if (srcF.exists() && srcF.length() > 0) {
+                            copyFileIfChanged(srcF, qqAvatarF, aItem.getLastModified());
                         }
                     }
                 }
@@ -577,14 +573,10 @@ public class ConfigManager {
      */
     public static boolean saveCustomMenuIcon(Context context, Uri imageUri) {
         if (context == null || imageUri == null) return false;
+        Bitmap scaled = null;
         try {
-            InputStream is = context.getContentResolver().openInputStream(imageUri);
-            if (is == null) return false;
-            Bitmap original = BitmapFactory.decodeStream(is);
-            is.close();
-            if (original == null) return false;
-
-            Bitmap scaled = Bitmap.createScaledBitmap(original, 128, 128, true);
+            scaled = decodeScaledIconFromUri(context, imageUri, 128);
+            if (scaled == null) return false;
 
             java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
             scaled.compress(Bitmap.CompressFormat.PNG, 100, baos);
@@ -617,9 +609,13 @@ public class ConfigManager {
             BitmapCacheManager.clearCache();
             notifyConfigChanged(context);
             return true;
-        } catch (Throwable t) {
-            AppLogger.e(TAG, "保存自定义菜单图标异常", t);
+        } catch (Exception e) {
+            AppLogger.e(TAG, "保存自定义菜单图标异常", e);
             return false;
+        } finally {
+            if (scaled != null && !scaled.isRecycled()) {
+                scaled.recycle();
+            }
         }
     }
 
@@ -705,21 +701,93 @@ public class ConfigManager {
      */
     public static boolean saveBallIcon(Context context, Uri imageUri) {
         if (context == null || imageUri == null) return false;
+        Bitmap scaled = null;
         try {
-            InputStream is = context.getContentResolver().openInputStream(imageUri);
-            if (is == null) return false;
-            Bitmap original = BitmapFactory.decodeStream(is);
-            is.close();
-            if (original == null) return false;
+            scaled = decodeScaledIconFromUri(context, imageUri, 96);
+            if (scaled == null) return false;
 
-            Bitmap scaled = Bitmap.createScaledBitmap(original, 96, 96, true);
             saveBitmapToFile(scaled, StoragePaths.getBallIconFile());
             saveBitmapToFile(scaled, StoragePaths.getQqMediaBallIconFile());
             notifyConfigChanged(context);
             return true;
-        } catch (Throwable t) {
-            AppLogger.e(TAG, "保存自定义悬浮球图片异常", t);
+        } catch (Exception e) {
+            AppLogger.e(TAG, "保存自定义悬浮球图片异常", e);
             return false;
+        } finally {
+            if (scaled != null && !scaled.isRecycled()) {
+                scaled.recycle();
+            }
+        }
+    }
+
+    /**
+     * 带 inJustDecodeBounds 预降采样的图标解码与缩放工具，防止大图 OOM
+     */
+    private static Bitmap decodeScaledIconFromUri(Context context, Uri imageUri, int targetSize) {
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
+        try (InputStream isBounds = context.getContentResolver().openInputStream(imageUri)) {
+            if (isBounds == null) return null;
+            BitmapFactory.decodeStream(isBounds, null, opts);
+        } catch (Exception e) {
+            AppLogger.e(TAG, "读取图标尺寸失败", e);
+            return null;
+        }
+        int sampleSize = 1;
+        while ((opts.outWidth / sampleSize) > targetSize * 2 || (opts.outHeight / sampleSize) > targetSize * 2) {
+            sampleSize *= 2;
+        }
+        opts.inJustDecodeBounds = false;
+        opts.inSampleSize = Math.max(1, sampleSize);
+
+        Bitmap original;
+        try (InputStream is = context.getContentResolver().openInputStream(imageUri)) {
+            if (is == null) return null;
+            original = BitmapFactory.decodeStream(is, null, opts);
+        } catch (Exception e) {
+            AppLogger.e(TAG, "解码图标流失败", e);
+            return null;
+        }
+        if (original == null) return null;
+
+        Bitmap scaled = Bitmap.createScaledBitmap(original, targetSize, targetSize, true);
+        if (scaled != original) {
+            original.recycle();
+        }
+        return scaled;
+    }
+
+    /**
+     * 流式拷贝文件到镜像目录（仅当长度或时间戳不一致时才写入，避免冗余编解码）
+     */
+    private static void copyFileIfChanged(File src, File dst, long targetModified) {
+        if (src == null || dst == null || !src.exists()) return;
+        if (dst.exists() && dst.length() == src.length()
+                && (targetModified <= 0 || dst.lastModified() == targetModified)) {
+            return;
+        }
+        try {
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            try (java.io.FileInputStream fis = new java.io.FileInputStream(src);
+                 FileOutputStream fos = new FileOutputStream(dst)) {
+                byte[] buf = new byte[8192];
+                int len;
+                while ((len = fis.read(buf)) != -1) {
+                    fos.write(buf, 0, len);
+                }
+                fos.flush();
+            }
+            if (targetModified > 0) {
+                dst.setLastModified(targetModified);
+            }
+            try {
+                dst.setReadable(true, false);
+            } catch (Exception e) {
+                AppLogger.d(TAG, "dst setReadable 安全跳过: " + e.getMessage());
+            }
+        } catch (Exception e) {
+            AppLogger.d(TAG, "copyFileIfChanged 安全跳过: " + e.getMessage());
         }
     }
 

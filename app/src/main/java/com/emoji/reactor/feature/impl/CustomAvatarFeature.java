@@ -1033,32 +1033,38 @@ public class CustomAvatarFeature extends BaseFeature {
 
     private static List<View> findAllViews(View root) {
         List<View> list = new ArrayList<>();
-        if (root == null) return list;
-        list.add(root);
+        collectViews(root, list);
+        return list;
+    }
+
+    private static void collectViews(View root, List<View> out) {
+        if (root == null) return;
+        out.add(root);
         if (root instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) root;
             for (int i = 0; i < vg.getChildCount(); i++) {
-                View child = vg.getChildAt(i);
-                list.addAll(findAllViews(child));
+                collectViews(vg.getChildAt(i), out);
             }
         }
-        return list;
     }
 
     private static List<ImageView> findAllImageViews(View root) {
         List<ImageView> list = new ArrayList<>();
-        if (root == null) return list;
+        collectImageViews(root, list);
+        return list;
+    }
+
+    private static void collectImageViews(View root, List<ImageView> out) {
+        if (root == null) return;
         if (root instanceof ImageView) {
-            list.add((ImageView) root);
+            out.add((ImageView) root);
         }
         if (root instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) root;
             for (int i = 0; i < vg.getChildCount(); i++) {
-                View child = vg.getChildAt(i);
-                list.addAll(findAllImageViews(child));
+                collectImageViews(vg.getChildAt(i), out);
             }
         }
-        return list;
     }
 
     /**
@@ -1613,12 +1619,11 @@ public class CustomAvatarFeature extends BaseFeature {
                     Object thisObj = param.thisObject;
                     if (!(thisObj instanceof ImageView)) return;
                     ImageView iv = (ImageView) thisObj;
-                    AppLogger.logOnce(TAG, "imgHook触发", new Throwable("m=" + param.method.getName() + " cls=" + iv.getClass().getName() + " hasTag=" + (iv.getTag(ID_CUSTOM_AVATAR_TAG) != null)));
                     Object tag = iv.getTag(ID_CUSTOM_AVATAR_TAG);
                     if (!(tag instanceof String)) return;
                     String targetId = (String) tag;
                     String customPath = RemoteConfigHelper.getCustomAvatarPath(targetId);
-                    AppLogger.logOnce(TAG, "imgHook诊断", new Throwable("m=" + param.method.getName() + " cls=" + iv.getClass().getSimpleName() + " id=" + targetId + " path=" + customPath));
+                    AppLogger.logOnce(TAG, "imgHook诊断", "m=" + param.method.getName() + " cls=" + iv.getClass().getSimpleName() + " id=" + targetId + " path=" + customPath);
                     if (customPath == null) return;
                     Bitmap circleBm = getOrCreateCircleBitmap(targetId, customPath);
                     if (circleBm == null) return;
@@ -1785,7 +1790,7 @@ public class CustomAvatarFeature extends BaseFeature {
                                 // 步骤 3：命中受控目标，为目标打 Tag 并设图
                                 rootVg.setTag(ID_CUSTOM_AVATAR_TAG, targetId);
                                 avatarIv.setTag(ID_CUSTOM_AVATAR_TAG, targetId);
-                                AppLogger.logOnce(TAG, "bindHook设Tag", new Throwable("cls=" + avatarIv.getClass().getName() + " id=" + targetId));
+                                AppLogger.logOnce(TAG, "bindHook设Tag", "cls=" + avatarIv.getClass().getName() + " id=" + targetId);
                                 avatarIv.setImageBitmap(circleBm);
                                 avatarIv.postInvalidate();
                                 AppLogger.i(TAG, "【AIO气泡头像绑定成功】ID=" + targetId);
