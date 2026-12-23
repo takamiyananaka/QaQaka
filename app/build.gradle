@@ -10,8 +10,8 @@ android {
         applicationId "com.emoji.reactor"
         minSdk 26
         targetSdk 34
-        versionCode 46
-        versionName "1.5.11"
+        versionCode 47
+        versionName "1.5.12"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }

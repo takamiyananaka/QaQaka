@@ -3071,7 +3071,41 @@ public class CustomAvatarFeature extends BaseFeature {
         clearCustomAvatarViewsRecursively(row);
     }
 
+    private static volatile Boolean sIsSandHookRuntime;
+
+    /**
+     * 精准识别当前是否运行在 SandHook（如旧版 LSPatch/太极）兼容层上。
+     * 在 FPA / LSPosed (LSPlant) 环境下返回 false，保持原有行为 100% 不变。
+     */
+    static boolean isSandHookRuntime() {
+        Boolean cached = sIsSandHookRuntime;
+        if (cached != null) return cached;
+        boolean detected = false;
+        try {
+            ClassLoader[] loaders = new ClassLoader[] {
+                    XposedBridge.class.getClassLoader(),
+                    CustomAvatarFeature.class.getClassLoader()
+            };
+            for (ClassLoader cl : loaders) {
+                if (cl == null) continue;
+                try {
+                    Class.forName("com.swift.sandhook.xposedcompat.methodgen.DynamicBridge", false, cl);
+                    detected = true;
+                    break;
+                } catch (ClassNotFoundException ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        sIsSandHookRuntime = detected;
+        return detected;
+    }
+
     private void hookRecyclerView(ClassLoader cl) {
+        if (isSandHookRuntime()) {
+            AppLogger.i(TAG, "检测到 SandHook 运行环境，跳过 RecyclerView 动态 Adapter Hook 以防止 Android 10 ART/GC 崩溃");
+            return;
+        }
         String[] rvClasses = {
                 "androidx.recyclerview.widget.RecyclerView",
                 "com.tencent.widget.RecyclerView"
@@ -3086,6 +3120,7 @@ public class CustomAvatarFeature extends BaseFeature {
                             XposedBridge.hookMethod(m, new XC_MethodHook() {
                                 @Override
                                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                                    if (!isEnabledRuntime()) return;
                                     if (param.args != null && param.args.length > 0 && param.args[0] != null) {
                                         hookDynamicRecyclerViewAdapter(param.args[0].getClass());
                                     }
@@ -3102,7 +3137,7 @@ public class CustomAvatarFeature extends BaseFeature {
     }
 
     private void hookDynamicRecyclerViewAdapter(Class<?> clazz) {
-        if (clazz == null || !hookedAdapterClassSet.add(clazz)) return;
+        if (clazz == null || isSandHookRuntime() || !hookedAdapterClassSet.add(clazz)) return;
         try {
             Class<?> curr = clazz;
             while (curr != null && curr != Object.class) {
@@ -3113,8 +3148,8 @@ public class CustomAvatarFeature extends BaseFeature {
                 }
                 for (Method m : curr.getDeclaredMethods()) {
                     if (Modifier.isAbstract(m.getModifiers())) continue;
-                    if (!sHookedMethodSet.add(m)) continue;
                     if ("onBindViewHolder".equals(m.getName()) && m.getParameterTypes().length >= 2) {
+                        if (!sHookedMethodSet.add(m)) continue;
                         XposedBridge.hookMethod(m, new XC_MethodHook() {
                             @Override
                             protected void afterHookedMethod(MethodHookParam param) throws Throwable {
